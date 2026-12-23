@@ -1,7 +1,7 @@
 # Copyright 2026 Ori Nexus Systems LTD
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure validation for the Ori skill package v1 contract.
+"""Pure validation for the Ori skill package contract.
 
 This module mirrors the contract implemented by runtime v2 without importing
 runtime or SDK internals. Validation operates only on already-decoded metadata;
@@ -275,10 +275,14 @@ def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
             trigger.get("requires_approval", False),
             f"triggers[{name}].requires_approval",
         )
-        _require_int(
+        approval_timeout = _require_int(
             trigger.get("approval_timeout_seconds", 300),
             f"triggers[{name}].approval_timeout_seconds",
         )
+        if approval_timeout < 1:
+            raise _invalid(
+                f"triggers[{name}].approval_timeout_seconds must be at least 1"
+            )
         safe_default = _require_string(
             trigger.get("safe_default_action", "log_to_dashboard"),
             f"triggers[{name}].safe_default_action",
@@ -447,6 +451,8 @@ def validate_skill_metadata(skill_yaml: object) -> SkillValidationResult:
     trigger_names = tuple(trigger.name for trigger in triggers)
     _parse_prompts(root.get("prompts", {}), set(trigger_names))
     _require_mapping(root.get("config", {}), "config")
+    if "config_schema" in root:
+        _require_mapping(root["config_schema"], "config_schema")
 
     trigger_tiers = frozenset(trigger.action_tier for trigger in triggers)
     declared_tiers = trigger_tiers | action_tiers

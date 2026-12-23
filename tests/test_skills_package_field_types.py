@@ -24,16 +24,6 @@ _MANIFEST = cast(
 _CORPUS = cast(dict[str, Any], json.loads(_CORPUS_PATH.read_text(encoding="utf-8")))
 _CASES = cast(list[dict[str, Any]], _CORPUS["cases"])
 
-# Cases only skills-package/v3 makes, while the Hub admits for v2 runtimes: a v2
-# runtime upper-cases an ASCII action tier, and config_schema is v3's.
-_V3_ONLY = frozenset(
-    {
-        "action_tier_lowercase_refused",
-        "config_schema_null_refused",
-        "config_schema_wrong_type_refused",
-    }
-)
-
 
 def test_the_corpus_is_vendored_unchanged() -> None:
     assert _MANIFEST["source_repository"] == "ori-platform/ori-specs"
@@ -41,12 +31,11 @@ def test_the_corpus_is_vendored_unchanged() -> None:
     digest = hashlib.sha256(_CORPUS_PATH.read_bytes()).hexdigest()
     assert digest == _MANIFEST["files"]["field-types.json"]
     assert _CORPUS["phase"] == "package_admission"
-    assert _V3_ONLY <= {case["name"] for case in _CASES}
 
 
 @pytest.mark.parametrize(
     "case",
-    [case for case in _CASES if case["name"] not in _V3_ONLY],
+    _CASES,
     ids=lambda case: str(case["name"]),
 )
 def test_admission_follows_the_field_types_corpus(case: dict[str, Any]) -> None:
@@ -59,6 +48,14 @@ def test_admission_follows_the_field_types_corpus(case: dict[str, Any]) -> None:
         validate_skill_metadata(manifest)
     for identifier in case["must_name"]:
         assert identifier in str(refused.value), (identifier, str(refused.value))
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_an_approval_timeout_below_one_is_refused(timeout: int) -> None:
+    manifest = _accepted_manifest()
+    manifest["triggers"][0]["approval_timeout_seconds"] = timeout
+    with pytest.raises(SkillValidationError, match="approval_timeout_seconds"):
+        validate_skill_metadata(manifest)
 
 
 def _accepted_manifest() -> dict[str, Any]:
