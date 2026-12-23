@@ -125,10 +125,14 @@ body:
       label: Contract References
       description: "Links to specs, implementation references, runtime code, or SDK contract files relevant to this repo."
       placeholder: |
-        - `ori-specs/skill-package/v1.md` — skill package schema
-        - `ori-specs/signing/v1.md` — Ed25519 signing contract
+        - `ori-specs/skills-package/` — skill package format, at the version the runtime implements
+        - `ori-specs/signing/` — skill signing contract, at the version the runtime implements
         - Skills Hub Implementation Reference section for this issue
-        - Runtime `ori/skills/loader.py` and `ori/skills/signing.py` when mirroring validation/signing
+        - When mirroring the runtime's admission rules:
+          - manifest grammar and workload budgets: runtime `ori/skills/_manifest.py`
+          - trigger, action and tier validation: runtime `ori/skills/_validation.py`
+          - community signature admission: runtime `ori/skills/_loader.py`, with the verifier in `ori/skills/signing.py`
+          - which skills ship with the runtime: runtime `ori/skills/_provenance.py`
     validations:
       required: false
 
