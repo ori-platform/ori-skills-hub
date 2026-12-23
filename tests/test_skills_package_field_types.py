@@ -50,10 +50,13 @@ def test_admission_follows_the_field_types_corpus(case: dict[str, Any]) -> None:
         assert identifier in str(refused.value), (identifier, str(refused.value))
 
 
-@pytest.mark.parametrize("timeout", [0, -1])
-def test_an_approval_timeout_below_one_is_refused(timeout: int) -> None:
+@pytest.mark.parametrize(("timeout", "admitted"), [(1, True), (0, False), (-1, False)])
+def test_an_approval_timeout_is_at_least_one(timeout: int, admitted: bool) -> None:
     manifest = _accepted_manifest()
     manifest["triggers"][0]["approval_timeout_seconds"] = timeout
+    if admitted:
+        validate_skill_metadata(manifest)
+        return
     with pytest.raises(SkillValidationError, match="approval_timeout_seconds"):
         validate_skill_metadata(manifest)
 
