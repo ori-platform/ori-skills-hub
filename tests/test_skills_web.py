@@ -838,6 +838,8 @@ def test_download_v1_headers_and_body(fixture: Any) -> None:
         "/api/skills//download?version=1.0.0",
         "/api/skills/en%65rgy",
         "/api/skills/en%2Fergy/download?version=1.0.0",
+        "/api/skills/scans%2F" + "0" * 32,
+        "/api/skills/scans%2f" + "0" * 32,
         "/api/skills/.energy",
         "/api/skills/-energy",
         "/api/skills/energy%20",
@@ -926,20 +928,22 @@ def test_identical_answers_per_group(fixture: Any) -> None:
     _publish(client, fixture, "held", "1.0.0", tier="C")
     _publish(client, fixture, "gone", "1.0.0")
     _transition(client, fixture, "gone", "1.0.0", "unlist")
+    _publish(client, fixture, "rej", "1.0.0", tier="C")
+    _transition(client, fixture, "rej", "1.0.0", "reject")
+    _publish(client, fixture, "energy", "5.0.0", tier="C")
+    _transition(client, fixture, "energy", "5.0.0", "reject")
 
     def answer(target: str) -> tuple[int, bytes, list[tuple[str, str]]]:
         response = client.get(target)
         return response.status_code, response.content, sorted(response.headers.items())
 
+    names = ("missing", "held", "gone", "rej")
     groups = [
-        [f"/api/skills/{name}" for name in ("missing", "held", "gone")],
-        [
-            f"/api/skills/{name}/download?version=1.0.0"
-            for name in ("missing", "held", "gone")
-        ],
+        [f"/api/skills/{name}" for name in names],
+        [f"/api/skills/{name}/download?version=1.0.0" for name in names],
         [
             f"/api/skills/energy/download?version={version}"
-            for version in ("2.0.0", "3.0.0", "9.0.0")
+            for version in ("2.0.0", "3.0.0", "5.0.0", "9.0.0")
         ],
     ]
     for group in groups:
@@ -991,3 +995,34 @@ def test_name_and_version_are_matched_exactly(fixture: Any) -> None:
             404,
             b'{"error":"not_found","v":1}',
         ), target
+
+
+def test_reads_show_only_names_and_versions_in_v1_forms(fixture: Any) -> None:
+    # Publication admits names and versions skills-hub-api/v1 cannot carry; no
+    # v1 read can fetch them, so the list and the detail do not show them.
+    client = TestClient(fixture.app())
+    for name in ("alpha", "café", "a b", "x" * 70, "beta", "a-b_c.d"):
+        _publish(client, fixture, name, "1.0.0")
+    for version in ("1.0.0", "1.0\u200b", "v" * 40, "2.0.0"):
+        _publish(client, fixture, "zz", version)
+
+    names = [{"name": n} for n in ("a-b_c.d", "alpha", "beta", "zz")]
+    for limit in (1, 2, 3, 100):
+        assert _walk(client, "/api/skills", "skills", limit) == names
+    for limit in (1, 2, 3, 100):
+        assert _walk(client, "/api/skills/zz", "versions", limit) == ["1.0.0", "2.0.0"]
+    # A page whose every version is hidden still carries the walk on.
+    page = client.get("/api/skills/zz?limit=1").json()
+    page = client.get(f"/api/skills/zz?limit=1&cursor={page['next_cursor']}").json()
+    assert page["versions"] == []
+    assert page["next_cursor"] is not None
+
+
+def test_scan_status_route_takes_only_an_unescaped_target(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    assert client.get(f"/api/skills/scans/{'0' * 32}").status_code == 401
+    response = client.get("/api/skills/scans%2F" + "0" * 32)
+    assert (response.status_code, response.content) == (
+        400,
+        b'{"error":"bad_request","v":1}',
+    )

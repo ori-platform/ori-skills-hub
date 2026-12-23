@@ -16,7 +16,10 @@ from fastapi import (
     Response,
     status,
 )
+from fastapi.routing import APIRoute
 from starlette.convertors import Convertor, register_url_convertor
+from starlette.routing import Match
+from starlette.types import Scope
 
 from hub.core.errors import (
     PublishAuthorMismatchError,
@@ -171,6 +174,20 @@ class _ScanJobIdConvertor(Convertor[str]):
 register_url_convertor("scan_job_id", _ScanJobIdConvertor())
 
 
+class _LiteralPathRoute(APIRoute):
+    """A route matched only by a request target written without escapes.
+
+    Starlette matches the decoded path, so ``/api/skills/scans%2F<id>``, a
+    detail read of one percent-encoded name, would otherwise reach the scan
+    status route; it falls through to the reads, which refuse it.
+    """
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if b"%" in scope.get("raw_path", b"%"):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 def create_skill_router(
     author_identity_service: AuthorIdentityService,
     *,
@@ -186,7 +203,6 @@ def create_skill_router(
     router = APIRouter(prefix="/api/skills", tags=["skills"])
     require_author = author_authentication_dependency(author_identity_service)
 
-    @router.get("/scans/{job_id:scan_job_id}")
     async def scan_status(
         job_id: str,
         actor: AuthenticatedAuthor = Depends(require_author),  # noqa: B008
@@ -214,6 +230,13 @@ def create_skill_router(
             ),
         }
 
+    router.add_api_route(
+        "/scans/{job_id:scan_job_id}",
+        scan_status,
+        methods=["GET"],
+        route_class_override=_LiteralPathRoute,
+    )
+
     async def list_page(read: public_api.Read) -> Response:
         after = None
         if read.cursor is not None:
@@ -240,12 +263,18 @@ def create_skill_router(
         versions = await repository.list_listed_version_positions(
             name=name, after=after, limit=read.limit + 1
         )
-        page = versions[: read.limit]
+        # A version outside v1's form is one no v1 read can fetch: it is not
+        # shown, and a page may then hold fewer than ``limit`` versions.
         next_cursor = (
-            public_api.detail_cursor(page[-1].position)
+            public_api.detail_cursor(versions[read.limit - 1].position)
             if len(versions) > read.limit
             else None
         )
+        page = [
+            entry
+            for entry in versions[: read.limit]
+            if public_api.is_version(entry.version)
+        ]
         return public_api.json_response(
             {
                 "name": name,
@@ -282,8 +311,11 @@ def create_skill_router(
         )
 
     async def public_read(request: Request) -> Response:
-        raw_path = request.scope.get("raw_path") or request.url.path.encode("utf-8")
+        raw_path = request.scope.get("raw_path")
         try:
+            if not isinstance(raw_path, bytes):
+                # A server that does not pass the target's bytes cannot be judged.
+                raise public_api.unavailable()
             read = public_api.parse_read(raw_path, request.scope["query_string"])
             if read is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)

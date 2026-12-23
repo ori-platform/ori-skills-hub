@@ -15,6 +15,7 @@ from sqlalchemy import (
     Integer,
     Select,
     and_,
+    func,
     insert,
     literal,
     literal_column,
@@ -66,13 +67,17 @@ class ListedVersionPosition:
 
     ``position`` is the storage row id of the version's ``listed`` audit
     record. The audit table is append-only and a version is listed at most
-    once, so positions grow in the order versions were first listed.
+    once, so positions grow in the order versions were first listed. Its
+    limit: the table has no INTEGER PRIMARY KEY, so a ``VACUUM`` or a rebuild
+    of ``skill_transition_audit`` may renumber rows; positions, and the detail
+    cursors that carry them, hold only while neither runs.
     """
 
     version: str
     position: int
 
 
+_MAX_PUBLIC_NAME_CHARS = 64
 #: The row id of a transition audit record: its insertion order.
 _LISTING_POSITION: ColumnElement[int] = literal_column(
     "skill_transition_audit.rowid", type_=Integer
@@ -384,8 +389,8 @@ class HubRepository:
         statement = (
             update(SkillVersionModel)
             .where(
-                SkillVersionModel.name == _required(name, "name"),
-                SkillVersionModel.version == _required(version, "version"),
+                SkillVersionModel.name == name,
+                SkillVersionModel.version == version,
                 SkillVersionModel.status == SkillStatus.LISTED.value,
             )
             .values(downloads=SkillVersionModel.downloads + 1)
@@ -415,7 +420,13 @@ class HubRepository:
         if not 1 <= limit <= 101:
             raise ValueError("limit must be between 1 and 101")
         statement = select(SkillVersionModel.name).where(
-            SkillVersionModel.status == SkillStatus.LISTED.value
+            SkillVersionModel.status == SkillStatus.LISTED.value,
+            # skills-hub-api/v1 *Name*: a name outside its grammar is one no v1
+            # read can reach, so the list does not show it. GLOB is SQLite's
+            # case-sensitive, byte-wise pattern match.
+            func.length(SkillVersionModel.name) <= _MAX_PUBLIC_NAME_CHARS,
+            SkillVersionModel.name.op("GLOB", is_comparison=True)("[A-Za-z0-9]*"),
+            ~SkillVersionModel.name.op("GLOB", is_comparison=True)("*[^A-Za-z0-9._-]*"),
         )
         if after is not None:
             statement = statement.where(SkillVersionModel.name > after)

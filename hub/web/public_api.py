@@ -198,16 +198,24 @@ def _limit(value: bytes) -> int:
     return int(value)
 
 
+def is_version(version: str) -> bool:
+    """Whether ``version`` holds *Version*'s identity field rules."""
+
+    return (
+        1 <= len(version) <= _MAX_VERSION_CODE_POINTS
+        and not version.isspace()
+        and not any(
+            unicodedata.category(char) in _REFUSED_CATEGORIES for char in version
+        )
+    )
+
+
 def _version(value: bytes) -> str:
     try:
         version = value.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise bad_request() from exc
-    if (
-        not 1 <= len(version) <= _MAX_VERSION_CODE_POINTS
-        or version.isspace()
-        or any(unicodedata.category(char) in _REFUSED_CATEGORIES for char in version)
-    ):
+    if not is_version(version):
         raise bad_request()
     return version
 
