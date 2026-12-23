@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
+import hashlib
 import io
 import json
 import tarfile
@@ -16,6 +18,7 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -25,9 +28,14 @@ from hub.db.session import Database
 from hub.integrations.scan import ScanResult
 from hub.security.author_identity import AuthorIdentityService
 from hub.security.hub_keys import HubSigningKeys
-from hub.security.signing import parse_detached_metadata_json, verify_artifact_signature
+from hub.security.signing import (
+    digest_statement_signing_input,
+    parse_detached_metadata_json,
+    verify_artifact_signature,
+)
 from hub.storage.objects import ContentAddressedStorage
 from hub.storage.tarball import TarballLimits
+from hub.web import public_api
 from hub.web.main import create_app
 from hub.web.skills import create_skill_router
 
@@ -207,7 +215,11 @@ def test_async_publish_returns_202_with_durable_nonpublic_scan_job(
     assert payload["status"] == "pending_review"
     assert payload["scanner_state"] == "pending_submission"
     assert payload["scan_status_url"] == (f"/api/skills/scans/{payload['scan_job_id']}")
-    assert client.get("/api/skills").json() == {"skills": []}
+    assert client.get("/api/skills").json() == {
+        "next_cursor": None,
+        "skills": [],
+        "v": 1,
+    }
     replay = client.post(
         "/api/skills", content=fixture.upload, headers=fixture.headers()
     )
@@ -355,12 +367,20 @@ def test_public_list_and_detail_exclude_pending_review_skills(fixture: Any) -> N
 
     listing = client.get("/api/skills")
     assert listing.status_code == 200
-    assert [skill["name"] for skill in listing.json()["skills"]] == ["energy"]
+    assert listing.json() == {
+        "next_cursor": None,
+        "skills": [{"name": "energy"}],
+        "v": 1,
+    }
 
     detail = client.get("/api/skills/energy")
     assert detail.status_code == 200
-    assert detail.json()["name"] == "energy"
-    assert detail.json()["versions"][0]["version"] == "1.0.0"
+    assert detail.json() == {
+        "name": "energy",
+        "next_cursor": None,
+        "v": 1,
+        "versions": ["1.0.0"],
+    }
 
     assert client.get("/api/skills/guarded-energy").status_code == 404
 
@@ -546,12 +566,18 @@ def test_download_returns_exact_listed_artifact_and_increments_once(
     response = client.get("/api/skills/energy/download?version=1.0.0")
     assert response.status_code == 200
     assert response.content == fixture.storage.read(listed.artifact_digest)
-    assert response.headers["content-type"] == "application/gzip"
-    assert (
-        "filename*=UTF-8''energy-1.0.0.tar.gz"
-        in response.headers["content-disposition"]
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["content-disposition"] == 'attachment; filename="energy"'
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert "content-encoding" not in response.headers
+    raw_metadata = base64.b64decode(
+        response.headers["x-hub-artifact-metadata"], validate=True
     )
-    metadata = parse_detached_metadata_json(response.headers["x-hub-artifact-metadata"])
+    assert (
+        base64.b64encode(raw_metadata).decode()
+        == (response.headers["x-hub-artifact-metadata"])
+    )
+    metadata = parse_detached_metadata_json(raw_metadata.decode("utf-8"))
     verify_artifact_signature(
         response.content,
         metadata,
@@ -588,7 +614,7 @@ def test_concurrent_public_downloads_return_artifact_and_count_every_response(
         assert artifact_bytes == fixture.storage.read(expected.artifact_digest)
         verify_artifact_signature(
             artifact_bytes,
-            parse_detached_metadata_json(raw_metadata),
+            parse_detached_metadata_json(base64.b64decode(raw_metadata).decode()),
             trust_anchor,
         )
     stored = _run(fixture.repository.get_skill(name="energy", version="1.0.0"))
@@ -602,7 +628,7 @@ def test_download_hides_missing_or_nonpublic_versions(fixture: Any) -> None:
     assert client.get("/api/skills/missing/download?version=1.0.0").status_code == 404
     guarded_download = client.get("/api/skills/guarded-energy/download?version=1.0.0")
     assert guarded_download.status_code == 404
-    assert client.get("/api/skills/guarded-energy/download").status_code == 404
+    assert client.get("/api/skills/guarded-energy/download").status_code == 400
 
 
 def test_download_does_not_increment_when_artifact_is_unavailable(fixture: Any) -> None:
@@ -643,3 +669,489 @@ def test_oversized_upload_is_rejected_at_ingress(tmp_path: Path) -> None:
         assert response.status_code == 413
     finally:
         _run(harness.database.dispose())
+
+
+# --- skills-hub-api/v1 reads -------------------------------------------------
+
+
+def _manifest(name: str, version: str, *, tier: str = "A") -> bytes:
+    # A JSON string is a YAML double-quoted scalar: it carries any name.
+    return f"""\
+name: {json.dumps(name)}
+version: {version}
+author: test-author
+triggers:
+  - name: threshold
+    condition: "value > 1"
+    action_tier: {tier}
+    safe_default_action: alert_operator
+actions:
+  available:
+    - name: alert_operator
+      tier: A
+  defaults:
+    threshold:
+      - alert_operator
+""".encode()
+
+
+def _publish(
+    client: TestClient, fixture: Any, name: str, version: str, **kw: str
+) -> None:
+    upload = _tarball(_manifest(name, version, **kw))
+    headers = fixture.headers(
+        idempotency_key="publish-"
+        + hashlib.sha256(f"{name}@{version}".encode()).hexdigest()
+    )
+    headers["X-Author-Artifact-Metadata"] = json.dumps(
+        _signing_keys().sign_artifact(upload)
+    )
+    response = client.post("/api/skills", content=upload, headers=headers)
+    assert response.status_code == 201, response.text
+
+
+def _transition(
+    client: TestClient, fixture: Any, name: str, version: str, action: str
+) -> None:
+    response = client.post(
+        f"/api/admin/skills/{name}/{version}/{action}",
+        json={"reason": f"{action} for the test"},
+        headers=fixture.admin_headers(idempotency_key=f"{action}-{name}-{version}"),
+    )
+    assert response.status_code == 200, response.text
+
+
+def _walk(client: TestClient, path: str, member: str, limit: int) -> list[object]:
+    items: list[object] = []
+    cursor: str | None = None
+    while True:
+        query = f"?limit={limit}" + (f"&cursor={cursor}" if cursor else "")
+        response = client.get(path + query)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert len(page[member]) <= limit
+        items.extend(page[member])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return items
+
+
+def test_v1_bodies_are_canonical_json(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+
+    for path in ("/api/skills", "/api/skills/energy", "/api/skills/missing"):
+        response = client.get(path)
+        assert response.headers["content-type"] == "application/json"
+        assert (
+            response.content
+            == json.dumps(
+                response.json(),
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode()
+        )
+    assert client.get("/api/skills/missing").content == b'{"error":"not_found","v":1}'
+
+
+def test_list_pages_listed_names_in_byte_order(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    for name in ("beta", "Alpha", "alpha", "gamma", "delta"):
+        _publish(client, fixture, name, "1.0.0")
+    _publish(client, fixture, "beta", "2.0.0")
+    _publish(client, fixture, "pending", "1.0.0", tier="C")
+
+    expected = [{"name": n} for n in ("Alpha", "alpha", "beta", "delta", "gamma")]
+    for limit in (1, 2, 3, 5, 100):
+        assert _walk(client, "/api/skills", "skills", limit) == expected
+    first = client.get("/api/skills?limit=2").json()
+    assert first["skills"] == expected[:2]
+    assert first["next_cursor"] is not None
+
+
+def test_detail_pages_versions_in_listing_order(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "2.0.0")
+    _publish(client, fixture, "energy", "3.0.0", tier="C")  # held in review
+    _publish(client, fixture, "energy", "1.0.0")
+    _publish(client, fixture, "energy", "1.5.0")
+    _transition(client, fixture, "energy", "3.0.0", "approve")  # listed last
+    _publish(client, fixture, "energy", "4.0.0", tier="C")  # never listed
+    _transition(client, fixture, "energy", "1.0.0", "unlist")
+
+    expected = ["2.0.0", "1.5.0", "3.0.0"]
+    for limit in (1, 2, 3, 100):
+        assert _walk(client, "/api/skills/energy", "versions", limit) == expected
+    detail = client.get("/api/skills/energy").json()
+    assert detail == {
+        "name": "energy",
+        "next_cursor": None,
+        "v": 1,
+        "versions": expected,
+    }
+
+
+def test_cursor_is_bound_to_its_path_and_its_position(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    for name in ("alpha", "beta", "gamma"):
+        _publish(client, fixture, name, "1.0.0")
+        _publish(client, fixture, name, "2.0.0")
+    list_cursor = client.get("/api/skills?limit=1").json()["next_cursor"]
+    detail_cursor = client.get("/api/skills/alpha?limit=1").json()["next_cursor"]
+
+    refused = [
+        f"/api/skills/alpha?cursor={list_cursor}",
+        f"/api/skills?cursor={detail_cursor}",
+        f"/api/skills/beta?cursor={detail_cursor}",
+        "/api/skills?cursor=AAAA",
+        "/api/skills?cursor=bDpub25l",  # "l:none", a name never listed
+        "/api/skills?cursor=bDphbHBoYR",  # "l:alpha" with non-zero padding bits
+        "/api/skills/alpha?cursor=ZDow",  # "d:0"
+    ]
+    for target in refused:
+        response = client.get(target)
+        assert (response.status_code, response.json()) == (
+            400,
+            {"error": "bad_cursor", "v": 1},
+        ), target
+    assert client.get(f"/api/skills?cursor={list_cursor}").status_code == 200
+
+    _transition(client, fixture, "alpha", "1.0.0", "unlist")
+    _transition(client, fixture, "alpha", "2.0.0", "unlist")
+    # The position the cursor follows is no longer listed: it is not honoured.
+    assert client.get(f"/api/skills?cursor={list_cursor}").json()["error"] == (
+        "bad_cursor"
+    )
+
+
+def test_download_v1_headers_and_body(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+    listed = _run(fixture.repository.get_listed_skill(name="energy", version="1.0.0"))
+
+    response = client.get("/api/skills/energy/download?version=1.0.0")
+    assert response.status_code == 200
+    assert response.content == fixture.storage.read(listed.artifact_digest)
+    metadata = base64.b64decode(response.headers["x-hub-artifact-metadata"])
+    assert json.loads(metadata)["artifact_sha256"] == listed.artifact_digest
+    assert len(response.headers["x-hub-artifact-metadata"]) <= 6236
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "/api/skills/",
+        "/api/skills//download?version=1.0.0",
+        "/api/skills/en%65rgy",
+        "/api/skills/en%2Fergy/download?version=1.0.0",
+        "/api/skills/scans%2F" + "0" * 32,
+        "/api/skills/scans%2f" + "0" * 32,
+        "/api/skills/.energy",
+        "/api/skills/-energy",
+        "/api/skills/energy%20",
+        f"/api/skills/{'a' * 65}",
+        "/api/skills/ener gy",
+        "/api/skills?limit=0",
+        "/api/skills?limit=101",
+        "/api/skills?limit=050",
+        "/api/skills?limit=",
+        "/api/skills?limit=1&limit=2",
+        "/api/skills?other=1",
+        "/api/skills?limit",
+        "/api/skills?limit=1&",
+        "/api/skills?cursor=" + "a" * 257,
+        "/api/skills?cursor=a.b",
+        "/api/skills/energy?version=1.0.0",
+        "/api/skills/energy/download",
+        "/api/skills/energy/download?version=",
+        "/api/skills/energy/download?version=1.0.0&version=1.0.0",
+        "/api/skills/energy/download?version=1.0.0&limit=1",
+        "/api/skills/energy/download?version=1+0",
+        "/api/skills/energy/download?version=1%2e0",
+        "/api/skills/energy/download?version=1%2E0",
+        "/api/skills?limit=%31",
+        "/api/skills/energy/download?version=1%2b0%2B",
+        "/api/skills/energy/download?version=1%2",
+        "/api/skills/energy/download?version=%20%20",
+        "/api/skills/energy/download?version=%FF",
+        "/api/skills/energy/download?version=1%00",
+        "/api/skills/energy/download?version=1%E2%80%8B",
+        "/api/skills/energy/download?version=" + "1" * 33,
+    ],
+)
+def test_request_form_refusals(fixture: Any, target: str) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+
+    response = client.get(target)
+    assert (response.status_code, response.content) == (
+        400,
+        b'{"error":"bad_request","v":1}',
+    ), target
+
+
+def test_request_forms_admitted_at_their_bounds(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    name = "A" + "b" * 63
+    version = "\U0001f600" * 32
+    _publish(client, fixture, name, version)
+    _publish(client, fixture, "e.n_e-rgy9", "1.0.0")
+
+    encoded = "%F0%9F%98%80" * 32
+    assert (
+        client.get(f"/api/skills/{name}/download?version={encoded}").status_code == 200
+    )
+    assert client.get(f"/api/skills/{name}?limit=100").json()["versions"] == [version]
+    assert client.get("/api/skills/e.n_e-rgy9?limit=1").status_code == 200
+    assert (
+        client.get("/api/skills/e.n_e-rgy9/download?version=1.0.0").status_code == 200
+    )
+
+
+def test_refusal_precedence(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+
+    cases = {
+        # The name's form before the query's, the query's before any state.
+        "/api/skills/bad!/download": "bad_request",
+        "/api/skills/missing/download": "bad_request",
+        "/api/skills/missing?limit=0": "bad_request",
+        # A name that is not listed before any cursor.
+        "/api/skills/missing?cursor=AAAA": "not_found",
+        "/api/skills/energy?cursor=AAAA": "bad_cursor",
+    }
+    for target, error in cases.items():
+        assert client.get(target).json() == {"error": error, "v": 1}, target
+
+
+def test_identical_answers_per_group(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+    _publish(client, fixture, "energy", "2.0.0")
+    _publish(client, fixture, "energy", "3.0.0", tier="C")
+    _transition(client, fixture, "energy", "2.0.0", "unlist")
+    _publish(client, fixture, "held", "1.0.0", tier="C")
+    _publish(client, fixture, "gone", "1.0.0")
+    _transition(client, fixture, "gone", "1.0.0", "unlist")
+    _publish(client, fixture, "rej", "1.0.0", tier="C")
+    _transition(client, fixture, "rej", "1.0.0", "reject")
+    _publish(client, fixture, "energy", "5.0.0", tier="C")
+    _transition(client, fixture, "energy", "5.0.0", "reject")
+
+    def answer(target: str) -> tuple[int, bytes, list[tuple[str, str]]]:
+        response = client.get(target)
+        return response.status_code, response.content, sorted(response.headers.items())
+
+    names = ("missing", "held", "gone", "rej")
+    groups = [
+        [f"/api/skills/{name}" for name in names],
+        [f"/api/skills/{name}/download?version=1.0.0" for name in names],
+        [
+            f"/api/skills/energy/download?version={version}"
+            for version in ("2.0.0", "3.0.0", "5.0.0", "9.0.0")
+        ],
+    ]
+    for group in groups:
+        answers = {target: answer(target) for target in group}
+        assert len(set(map(repr, answers.values()))) == 1, answers
+        status_code, content, _headers = next(iter(answers.values()))
+        assert (status_code, content) == (404, b'{"error":"not_found","v":1}')
+
+
+def test_unavailable_artifact_answers_the_refusal_body(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+    listed = _run(fixture.repository.get_listed_skill(name="energy", version="1.0.0"))
+    (
+        fixture.storage.objects_dir / listed.artifact_digest.removeprefix("sha256:")
+    ).unlink()
+
+    response = client.get("/api/skills/energy/download?version=1.0.0")
+    assert (response.status_code, response.content) == (
+        503,
+        b'{"error":"unavailable","v":1}',
+    )
+
+
+def test_skill_named_scans_is_read_like_any_other(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "scans", "1.0.0")
+
+    assert client.get("/api/skills/scans").json()["versions"] == ["1.0.0"]
+    download = client.get("/api/skills/scans/download?version=1.0.0")
+    assert download.status_code == 200
+    assert download.headers["content-disposition"] == 'attachment; filename="scans"'
+    # The scan status route still answers a job id, behind author auth.
+    assert client.get(f"/api/skills/scans/{'0' * 32}").status_code == 401
+
+
+def test_name_and_version_are_matched_exactly(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+
+    for target in (
+        "/api/skills/energy/download?version=%201.0.0",
+        "/api/skills/energy/download?version=1.0.0%20",
+        "/api/skills/Energy/download?version=1.0.0",
+        "/api/skills/ENERGY",
+    ):
+        response = client.get(target)
+        assert (response.status_code, response.content) == (
+            404,
+            b'{"error":"not_found","v":1}',
+        ), target
+
+
+def test_reads_show_only_names_and_versions_in_v1_forms(fixture: Any) -> None:
+    # Publication admits names and versions skills-hub-api/v1 cannot carry; no
+    # v1 read can fetch them, so the list and the detail do not show them.
+    client = TestClient(fixture.app())
+    for name in ("alpha", "café", "a b", "a\x00 b", "x" * 70, "beta", "a-b_c.d"):
+        _publish(client, fixture, name, "1.0.0")
+    for version in ("1.0.0", "1.0\u200b", "v" * 40, "2.0.0"):
+        _publish(client, fixture, "zz", version)
+
+    names = [{"name": n} for n in ("a-b_c.d", "alpha", "beta", "zz")]
+    for limit in (1, 2, 3, 100):
+        assert _walk(client, "/api/skills", "skills", limit) == names
+    for limit in (1, 2, 3, 100):
+        assert _walk(client, "/api/skills/zz", "versions", limit) == ["1.0.0", "2.0.0"]
+    # A page whose every version is hidden still carries the walk on.
+    page = client.get("/api/skills/zz?limit=1").json()
+    page = client.get(f"/api/skills/zz?limit=1&cursor={page['next_cursor']}").json()
+    assert page["versions"] == []
+    assert page["next_cursor"] is not None
+
+
+def test_scan_status_route_takes_only_an_unescaped_target(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    assert client.get(f"/api/skills/scans/{'0' * 32}").status_code == 401
+    response = client.get("/api/skills/scans%2F" + "0" * 32)
+    assert (response.status_code, response.content) == (
+        400,
+        b'{"error":"bad_request","v":1}',
+    )
+
+
+# --- the digest read ---------------------------------------------------------
+
+#: signing/v3 vectors-v3.json (ori-specs 51fe1c9), skill_digest case
+#: s1_accepted_ed25519_key_set_ed25519_set: the Hub artifact anchor's Ed25519
+#: seed, the statement it signs and the suite signing input.
+_V3_ANCHOR_SEED_HEX = "8d653f75a89ead3519fe0804ffca876f3da5b5a1c3a423f5895eab4ee9effe2b"
+_V3_ANCHOR_PUBLIC_B64 = "E3wU12G7uKEqLcyTs8APa3fWXDLOIdJ51C0Pv+mc4Kc="
+_V3_DIGEST_STATEMENT_JSON = (
+    '{"artifact_sha256":"sha256:36ca43ed4ad5fcb3e2f57195585555ad3d05e'
+    '9b62b1f72bde359ec38b7e90017","name":"generator-fuel-watch","sche'
+    'ma":"ori.skill_digest_statement.v1","signatures":["ed25519:Ed+1c'
+    "ejshIr7cOqDwQ2aTJgTTfesXKznjJNUh6lYXjewC9Y3+N9DwGTLNguaSQQdykk4d"
+    'KjEDWbJUn+4rgGSBA=="],"version":"1.4.0"}'
+)
+_V3_DIGEST_SIGNING_INPUT_B64 = (
+    "b3JpLnNpZ25hdHVyZV9zdWl0ZS52MQBlZDI1NTE5AG9yaS5za2lsbF9kaWdlc3Qu"
+    "djMAeyJhcnRpZmFjdF9zaGEyNTYiOiJzaGEyNTY6MzZjYTQzZWQ0YWQ1ZmNiM2Uy"
+    "ZjU3MTk1NTg1NTU1YWQzZDA1ZTliNjJiMWY3MmJkZTM1OWVjMzhiN2U5MDAxNyIs"
+    "Im5hbWUiOiJnZW5lcmF0b3ItZnVlbC13YXRjaCIsInNjaGVtYSI6Im9yaS5za2ls"
+    "bF9kaWdlc3Rfc3RhdGVtZW50LnYxIiwidmVyc2lvbiI6IjEuNC4wIn0="
+)
+
+
+def test_digest_statement_matches_the_signing_v3_vector() -> None:
+    seed_b64 = base64.b64encode(bytes.fromhex(_V3_ANCHOR_SEED_HEX)).decode()
+    keys = HubSigningKeys.from_base64_seeds(
+        manifest_seed_b64=seed_b64, artifact_seed_b64=seed_b64
+    )
+    assert keys.public_trust_anchors.artifact_public_key_b64 == _V3_ANCHOR_PUBLIC_B64
+    expected = json.loads(_V3_DIGEST_STATEMENT_JSON)
+
+    statement = keys.sign_digest_statement(
+        name=expected["name"],
+        version=expected["version"],
+        artifact_sha256=expected["artifact_sha256"],
+    )
+
+    assert public_api.body(statement) == _V3_DIGEST_STATEMENT_JSON.encode()
+    assert digest_statement_signing_input(statement, suite="ed25519") == (
+        base64.b64decode(_V3_DIGEST_SIGNING_INPUT_B64)
+    )
+
+
+def test_digest_read_statement_verifies(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+
+    response = client.get("/api/skills/energy/digest?version=1.0.0")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    statement = response.json()
+    assert response.content == public_api.body(statement)
+    assert len(response.content) <= 8192
+    assert set(statement) == {
+        "artifact_sha256",
+        "name",
+        "schema",
+        "signatures",
+        "version",
+    }
+    assert (statement["name"], statement["version"]) == ("energy", "1.0.0")
+    assert statement["schema"] == "ori.skill_digest_statement.v1"
+    download = client.get("/api/skills/energy/download?version=1.0.0").content
+    assert statement["artifact_sha256"] == (
+        "sha256:" + hashlib.sha256(download).hexdigest()
+    )
+    [signature] = statement["signatures"]
+    identifier, _, encoded = signature.partition(":")
+    assert identifier == "ed25519"
+    anchor = _signing_keys().public_trust_anchors.artifact_public_key_b64
+    Ed25519PublicKey.from_public_bytes(base64.b64decode(anchor)).verify(
+        base64.b64decode(encoded, validate=True),
+        digest_statement_signing_input(statement, suite="ed25519"),
+    )
+    # The digest read counts no download.
+    stored = _run(fixture.repository.get_skill(name="energy", version="1.0.0"))
+    assert stored.downloads == 1
+
+
+def test_digest_read_refusals_and_their_groups(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+    _publish(client, fixture, "energy", "2.0.0")
+    _publish(client, fixture, "energy", "3.0.0", tier="C")  # held in review
+    _publish(client, fixture, "energy", "4.0.0", tier="C")
+    _transition(client, fixture, "energy", "4.0.0", "reject")
+    _transition(client, fixture, "energy", "2.0.0", "unlist")
+    _publish(client, fixture, "held", "1.0.0", tier="C")
+    _publish(client, fixture, "gone", "1.0.0")
+    _transition(client, fixture, "gone", "1.0.0", "unlist")
+
+    def answer(target: str) -> tuple[int, bytes, list[tuple[str, str]]]:
+        response = client.get(target)
+        return response.status_code, response.content, sorted(response.headers.items())
+
+    groups = {
+        (404, b'{"error":"not_found","v":1}'): [
+            f"/api/skills/{name}/digest?version=1.0.0"
+            for name in ("missing", "held", "gone")
+        ],
+        (404, b'{"error":"version_unknown","v":1}'): [
+            f"/api/skills/energy/digest?version={version}"
+            for version in ("3.0.0", "4.0.0", "9.0.0", "%201.0.0")
+        ],
+        (410, b'{"error":"version_unlisted","v":1}'): [
+            "/api/skills/energy/digest?version=2.0.0"
+        ],
+    }
+    for (status_code, content), targets in groups.items():
+        answers = {target: answer(target) for target in targets}
+        assert len(set(map(repr, answers.values()))) == 1, answers
+        assert next(iter(answers.values()))[:2] == (status_code, content)
+
+    for target in (
+        "/api/skills/energy/digest",
+        "/api/skills/energy/digest?version=",
+        "/api/skills/energy/digest?version=1.0.0&limit=1",
+        "/api/skills/missing/digest",
+    ):
+        assert client.get(target).json() == {"error": "bad_request", "v": 1}, target

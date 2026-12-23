@@ -217,21 +217,34 @@ endpoints.
 
 ## Public Skill API
 
-Public endpoints expose only listed skill versions. Pending-review, rejected,
-and unlisted records return `404` and are never included in public results.
+The public reads follow `ori-specs/skills-hub-api/v1`. They expose only listed
+skill versions; pending-review, rejected and unlisted records are never
+included in a list or detail page.
 
-- `GET /api/skills` returns up to 100 public version summaries; use `limit`
-  (1-100) to bound the result set.
-- `GET /api/skills/{name}` returns every listed version for that name.
+- `GET /api/skills` lists listed skill names in ascending byte order, `limit`
+  (1-100, default 50) at a time, with an opaque `next_cursor` that is `null` on
+  the last page.
+- `GET /api/skills/{name}` lists one name's listed versions, oldest listing
+  first, paged the same way.
 - `GET /api/skills/{name}/download?version={version}` returns the exact signed
-  gzip tarball for one listed version. `version` is required; the Hub never
+  artifact for one listed version. `version` is required; the Hub never
   selects an implicit latest version.
+- `GET /api/skills/{name}/digest?version={version}` returns the signing/v3
+  `skill_digest` statement for one listed version, signed under the Hub
+  artifact key. An unknown version answers `404 version_unknown`, a withdrawn
+  one `410 version_unlisted`.
 
-Downloads use `application/gzip` with a safe attachment filename. The Hub
-returns `X-Hub-Artifact-Metadata`, a bounded strict JSON document containing
-the v1 schema, artifact digest, and Hub detached signature for the exact
-response bytes. Consumers must verify this metadata against the Hub artifact
-trust anchor before extracting the archive. The Hub verifies the stored
+Names and versions outside v1's forms are never shown, so a page may hold fewer
+than `limit` entries. Bodies are canonical JSON carrying `"v":1`, and a
+refusal is `{"error":...,"v":1}`. Causes in the same group get identical answers,
+so a refusal does not tell a missing name from a withdrawn one.
+
+Downloads use `application/octet-stream` with a safe attachment filename and
+`X-Content-Type-Options: nosniff`. The Hub returns `X-Hub-Artifact-Metadata`:
+canonical padded base64 of a bounded strict JSON document containing the v1
+schema, artifact digest, and Hub detached signature for the exact response
+bytes. Consumers must verify this metadata against the Hub artifact trust
+anchor before extracting the archive. The Hub verifies the stored
 content-addressed object before incrementing its download counter; unavailable
 or corrupted artifacts return `503` without incrementing the counter.
 
