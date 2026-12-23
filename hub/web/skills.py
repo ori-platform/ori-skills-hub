@@ -1,25 +1,22 @@
 # Copyright 2026 Ori Nexus Systems LTD
 # SPDX-License-Identifier: Apache-2.0
 
-"""Publish routes for author-signed community skill uploads."""
+"""The Hub's skill routes: author publication and the skills-hub-api/v1 reads."""
 
 from __future__ import annotations
 
-import json
 from typing import Annotated, NoReturn
-from urllib.parse import quote
 
 from fastapi import (
     APIRouter,
     Depends,
     Header,
     HTTPException,
-    Query,
     Request,
     Response,
     status,
 )
-from fastapi.responses import StreamingResponse
+from starlette.convertors import Convertor, register_url_convertor
 
 from hub.core.errors import (
     PublishAuthorMismatchError,
@@ -48,11 +45,11 @@ from hub.security.signing import (
 )
 from hub.storage.objects import ContentAddressedStorage
 from hub.storage.tarball import DEFAULT_TARBALL_LIMITS, TarballLimits
+from hub.web import public_api
 from hub.web.authors import author_authentication_dependency
 
 _PUBLISH_REASON = "skill publication"
 _MAX_REQUEST_HEADER_CHARS = 255
-_PUBLIC_LIST_LIMIT = 100
 _HUB_ARTIFACT_METADATA_HEADER = "X-Hub-Artifact-Metadata"
 
 
@@ -139,17 +136,6 @@ def _publish_payload(result: PublishResult) -> dict[str, object]:
     return payload
 
 
-def _public_skill_payload(skill: PublicSkillVersion) -> dict[str, object]:
-    return {
-        "name": skill.name,
-        "version": skill.version,
-        "author": skill.author,
-        "downloads": skill.downloads,
-        "published_at": skill.created_at.isoformat(),
-        "byte_size": skill.byte_size,
-    }
-
-
 def _not_found() -> NoReturn:
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
@@ -158,18 +144,31 @@ def _not_found() -> NoReturn:
 
 
 def _hub_artifact_metadata_header(skill: PublicSkillVersion) -> str:
-    metadata = json.dumps(
+    metadata = public_api.body(
         {
             "artifact_sha256": skill.artifact_digest,
             "schema": ARTIFACT_SIGNATURE_SCHEMA,
             "signature": skill.artifact_signature,
-        },
-        separators=(",", ":"),
-        sort_keys=True,
+        }
     )
-    if len(metadata.encode("utf-8")) > MAX_DETACHED_METADATA_BYTES:
+    if len(metadata) > MAX_DETACHED_METADATA_BYTES:
         raise RuntimeError("Hub artifact metadata exceeds its response header limit")
-    return metadata
+    return public_api.metadata_header(metadata)
+
+
+class _ScanJobIdConvertor(Convertor[str]):
+    """A scan job id, the hex of a record id; never ``download``, a read's."""
+
+    regex = "[0-9a-f]{32}"
+
+    def convert(self, value: str) -> str:
+        return value
+
+    def to_string(self, value: str) -> str:
+        return value
+
+
+register_url_convertor("scan_job_id", _ScanJobIdConvertor())
 
 
 def create_skill_router(
@@ -187,14 +186,7 @@ def create_skill_router(
     router = APIRouter(prefix="/api/skills", tags=["skills"])
     require_author = author_authentication_dependency(author_identity_service)
 
-    @router.get("")
-    async def list_skills(
-        limit: Annotated[int, Query(ge=1, le=_PUBLIC_LIST_LIMIT)] = 50,
-    ) -> dict[str, object]:
-        skills = await repository.list_listed_skills(limit=limit)
-        return {"skills": [_public_skill_payload(skill) for skill in skills]}
-
-    @router.get("/scans/{job_id}")
+    @router.get("/scans/{job_id:scan_job_id}")
     async def scan_status(
         job_id: str,
         actor: AuthenticatedAuthor = Depends(require_author),  # noqa: B008
@@ -222,44 +214,95 @@ def create_skill_router(
             ),
         }
 
-    @router.get("/{name}")
-    async def skill_detail(name: str) -> dict[str, object]:
-        versions = await repository.list_listed_versions(name=name)
-        if not versions:
-            _not_found()
-        return {
-            "name": versions[0].name,
-            "versions": [_public_skill_payload(skill) for skill in versions],
-        }
+    async def list_page(read: public_api.Read) -> Response:
+        after = None
+        if read.cursor is not None:
+            after = public_api.list_cursor_name(read.cursor)
+            if not await repository.name_is_listed(name=after):
+                raise public_api.bad_cursor()
+        names = await repository.list_listed_names(after=after, limit=read.limit + 1)
+        page = names[: read.limit]
+        next_cursor = (
+            public_api.list_cursor(page[-1]) if len(names) > read.limit else None
+        )
+        return public_api.json_response(
+            {"next_cursor": next_cursor, "skills": [{"name": n} for n in page], "v": 1}
+        )
 
-    @router.get("/{name}/download")
-    async def download_skill(
-        name: str,
-        version: str | None = Query(default=None),
-    ) -> StreamingResponse:
-        if version is None or not version.strip():
-            _not_found()
+    async def detail_page(read: public_api.Read, name: str) -> Response:
+        if not await repository.name_is_listed(name=name):
+            raise public_api.not_found()
+        after = None
+        if read.cursor is not None:
+            after = public_api.detail_cursor_position(read.cursor)
+            if not await repository.listed_position_exists(name=name, position=after):
+                raise public_api.bad_cursor()
+        versions = await repository.list_listed_version_positions(
+            name=name, after=after, limit=read.limit + 1
+        )
+        page = versions[: read.limit]
+        next_cursor = (
+            public_api.detail_cursor(page[-1].position)
+            if len(versions) > read.limit
+            else None
+        )
+        return public_api.json_response(
+            {
+                "name": name,
+                "next_cursor": next_cursor,
+                "v": 1,
+                "versions": [entry.version for entry in page],
+            }
+        )
+
+    async def download(name: str, version: str) -> Response:
         try:
             skill = await repository.get_listed_skill(name=name, version=version)
+        except (RecordNotFoundError, InvalidStateTransitionError) as exc:
+            # One answer for every cause: an unlisted name or version alike.
+            raise public_api.not_found() from exc
+        try:
             artifact_bytes = storage.read(skill.artifact_digest)
-            await repository.increment_downloads(name=skill.name, version=skill.version)
-        except (RecordNotFoundError, InvalidStateTransitionError):
-            _not_found()
         except (FileNotFoundError, StorageIntegrityError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="skill artifact is temporarily unavailable",
-            ) from exc
-
-        filename = quote(f"{skill.name}-{skill.version}.tar.gz", safe="")
-        return StreamingResponse(
-            iter((artifact_bytes,)),
-            media_type="application/gzip",
+            raise public_api.unavailable() from exc
+        if len(artifact_bytes) > public_api.MAX_ARTIFACT_BYTES:
+            raise public_api.unavailable()
+        try:
+            await repository.increment_downloads(name=skill.name, version=skill.version)
+        except (RecordNotFoundError, InvalidStateTransitionError) as exc:
+            raise public_api.not_found() from exc
+        return Response(
+            content=artifact_bytes,
+            media_type="application/octet-stream",
             headers={
-                "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+                "Content-Disposition": f'attachment; filename="{skill.name}"',
+                "X-Content-Type-Options": "nosniff",
                 _HUB_ARTIFACT_METADATA_HEADER: _hub_artifact_metadata_header(skill),
             },
         )
+
+    async def public_read(request: Request) -> Response:
+        raw_path = request.scope.get("raw_path") or request.url.path.encode("utf-8")
+        try:
+            read = public_api.parse_read(raw_path, request.scope["query_string"])
+            if read is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+            if read.kind == "list":
+                return await list_page(read)
+            assert read.name is not None
+            if read.kind == "detail":
+                return await detail_page(read, read.name)
+            assert read.version is not None
+            return await download(read.name, read.version)
+        except public_api.Refusal as refusal:
+            return public_api.refusal_response(refusal)
+
+    # skills-hub-api/v1 judges a read's path from its raw bytes, so one route
+    # receives every GET under the prefix that no other route answers.
+    router.add_api_route("", public_read, methods=["GET"])
+    router.add_api_route(
+        "/{_path:path}", public_read, methods=["GET"], include_in_schema=False
+    )
 
     @router.post(
         "",

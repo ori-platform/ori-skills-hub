@@ -372,7 +372,11 @@ def test_upload_refuses_the_keyless_signature_for_its_key(
         assert response.status_code == 422
         assert response.json()["detail"] == _REFUSED_KEY_DETAIL
         assert not any(path.is_file() for path in storage_root.rglob("*"))
-        assert TestClient(app).get("/api/skills").json() == {"skills": []}
+        assert TestClient(app).get("/api/skills").json() == {
+            "next_cursor": None,
+            "skills": [],
+            "v": 1,
+        }
     finally:
         _run(database.dispose())
 
