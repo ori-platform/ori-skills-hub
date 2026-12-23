@@ -9,18 +9,32 @@ The guard works on closed allow-lists:
   the rest below, parents included) is imported only by the files named for
   it, by a plain ``import``, never renamed; ``urllib.parse`` alone may be
   imported anywhere, and only by ``from urllib.parse import``;
-- no family is reached through one of the Hub's own modules;
+- no family is reached as an attribute of another module, the Hub's own
+  included, and relative imports are resolved before they are judged;
 - importlib is never imported and ``sys.modules`` is never read;
 - outside the policy module, a name from ssl, httpx or uvicorn is only
   called, written in an annotation or caught in an ``except``: it is never
   bound to another name, passed, returned or stored;
-- scan.py uses only the httpx names it needs, and its client takes only the
-  keywords it needs;
-- every httpx client takes the policy context and ``trust_env=False``, and
-  only the policy module builds or tunes a TLS context.
+- scan.py and serve.py use only the httpx, ssl and uvicorn names they need,
+  and their client and listener take only the keywords they need;
+- every httpx client takes the policy context, by name, and
+  ``trust_env=False``, and only the policy module builds or tunes a TLS
+  context.
+
+What it is. transport-security/v1 is proven by handshakes, through each
+endpoint's real connection path, not by a static check. The Hub's governed
+links are ``hub.download`` and ``hub.upload``, served by serve.py's listener,
+and ``hub.scan``, opened by scan.py's client. Each has one construction site,
+which this guard holds to one, and the probes in tests/test_transport.py run
+through it (``_GOVERNED_PATHS``). This guard is the Hub's drift guard around
+those probes: it catches an ordinary change that would open TLS some other
+way. The families in ``_HYGIENE_FAMILIES`` open TLS on no governed link; they
+are refused for hygiene, not as contract enforcement.
 
 Its limit: a context or client that reaches a call as a value (a parameter,
-an attribute or a container) is not traced. Review those by hand.
+an attribute or a container) is not traced, and neither is deliberate
+evasion: dynamic attribute or namespace access (getattr, vars, ``__dict__``,
+globals), exec, eval, reflection, ctypes or a subprocess. Review those by hand.
 """
 
 from __future__ import annotations
@@ -34,11 +48,33 @@ _SCAN = Path("integrations/scan.py")
 _SERVE = Path("web/serve.py")
 _LIMIT = (
     "a TLS context or client passed in as a value (a parameter, an attribute "
-    "or a container) is not traced by this guard"
+    "or a container), and deliberate evasion (dynamic access, exec, eval, "
+    "reflection, ctypes, a subprocess), are not traced by this guard"
 )
+#: Each governed link's one construction site, and the probes that run
+#: through it.
+_GOVERNED_PATHS: dict[str, tuple[Path, str, tuple[str, ...]]] = {
+    "hub.download and hub.upload": (
+        Path("web/serve.py"),
+        "uvicorn.Config",
+        ("test_launcher_serves_health_over_the_policy",),
+    ),
+    "hub.scan": (
+        Path("integrations/scan.py"),
+        "httpx.Client",
+        (
+            "test_outbound_client_offers_table_groups",
+            "test_outbound_client_completes_with_policy_servers",
+            "test_outbound_client_refuses_servers_outside_table",
+            "test_outbound_client_verifies_the_scanner_certificate",
+            "test_attacker_dropping_hybrid_handshakes_yields_no_classical_session",
+        ),
+    ),
+}
 
-#: Module families refused everywhere unless a file is named for them below.
-_FAMILIES = (
+#: Module families that build TLS contexts or open connections a governed
+#: link could use, refused everywhere unless a file is named for them below.
+_GOVERNED_FAMILIES = (
     "ssl",
     "_ssl",
     "http",
@@ -48,15 +84,23 @@ _FAMILIES = (
     "httpcore",
     "requests",
     "aiohttp",
+    "anyio",
     "uvicorn",
+    "importlib",
+)
+#: Modules that open TLS on no governed link, refused for hygiene only.
+_HYGIENE_FAMILIES = (
     "smtplib",
     "imaplib",
     "poplib",
     "ftplib",
     "xmlrpc",
-    "importlib",
+    "logging.handlers",
+    "xml.sax",
 )
-_FAMILY_TOPS = frozenset(family.split(".")[0] for family in _FAMILIES)
+_FAMILIES = _GOVERNED_FAMILIES + _HYGIENE_FAMILIES
+#: Families named by one segment, which no other module's attribute may name.
+_FAMILY_TOPS = frozenset(family for family in _FAMILIES if "." not in family)
 #: What each named file may import, by plain ``import``.
 _FILE_IMPORTS: dict[Path, frozenset[str]] = {
     _POLICY_MODULE: frozenset({"ssl", "httpx"}),
@@ -83,6 +127,26 @@ _SCAN_HTTPX_NAMES = frozenset(
 _SCAN_CLIENT_KEYWORDS = frozenset(
     {"headers", "follow_redirects", "verify", "trust_env", "transport", "timeout"}
 )
+#: The ssl and uvicorn names serve.py uses, and its listener's keywords.
+_SERVE_NAMES = frozenset({"ssl.SSLContext", "uvicorn.Config", "uvicorn.Server"})
+_SERVE_CONFIG_KEYWORDS = frozenset({"factory", "host", "port", "ssl_context_factory"})
+_FILE_NAMES: dict[Path, frozenset[str]] = {
+    _SCAN: _SCAN_HTTPX_NAMES,
+    _SERVE: _SERVE_NAMES,
+}
+#: Calls that open a connection and take ``ssl=`` by keyword.
+_CONNECTION_METHODS = frozenset(
+    {
+        "open_connection",
+        "create_connection",
+        "start_server",
+        "create_server",
+        "start_tls",
+        "open_unix_connection",
+        "start_unix_server",
+    }
+)
+_TLS_KEYWORDS = frozenset({"ssl", "tls", "tls_standard_compatible", "ssl_context"})
 
 _HTTPX_CLIENTS = frozenset({"httpx.Client", "httpx.AsyncClient"})
 _HTTPX_REQUEST_FUNCTIONS = frozenset(
@@ -143,7 +207,18 @@ def _module_in(name: str, modules: tuple[str, ...] | frozenset[str]) -> bool:
     return any(name == module or name.startswith(f"{module}.") for module in modules)
 
 
-def _aliases(tree: ast.AST) -> dict[str, str]:
+def _from_module(node: ast.ImportFrom, path: Path) -> str:
+    """The absolute module an ``ImportFrom`` names, relative ones resolved."""
+
+    if not node.level:
+        return node.module or ""
+    package = ["hub", *path.parent.parts]
+    if node.level > 1:
+        package = package[: len(package) - (node.level - 1)]
+    return ".".join([*package, *([node.module] if node.module else [])])
+
+
+def _aliases(tree: ast.AST, path: Path) -> dict[str, str]:
     aliases: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -153,9 +228,10 @@ def _aliases(tree: ast.AST) -> dict[str, str]:
                 else:
                     top = alias.name.split(".")[0]
                     aliases[top] = top
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+        elif isinstance(node, ast.ImportFrom):
+            base = _from_module(node, path)
             for alias in node.names:
-                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                aliases[alias.asname or alias.name] = f"{base}.{alias.name}"
     return aliases
 
 
@@ -180,14 +256,11 @@ def _import_violations(node: ast.Import | ast.ImportFrom, path: Path) -> list[st
             elif alias.asname is not None:
                 found.append(f"imports {alias.name} as {alias.asname}")
         return found
-    # A family module re-exported by one of the Hub's own modules.
-    if node.level or (node.module or "").split(".")[0] == "hub":
-        for alias in node.names:
-            if alias.name in _FAMILY_TOPS:
-                found.append(f"imports {alias.name} through a Hub module")
-    if node.level:
-        return found
-    base = node.module or ""
+    base = _from_module(node, path)
+    # A family module reached as another module's attribute.
+    for alias in node.names:
+        if alias.name in _FAMILY_TOPS:
+            found.append(f"imports {alias.name} through {base}")
     if base == "sys" and any(alias.name == "modules" for alias in node.names):
         found.append("imports sys.modules")
     if _module_in(base, _FAMILIES) and base not in _PURE_MODULES:
@@ -222,7 +295,8 @@ def _passive_positions(tree: ast.AST) -> set[int]:
 def violations(source: str, *, path: Path) -> list[str]:
     policy = path == _POLICY_MODULE
     tree = ast.parse(source)
-    aliases = _aliases(tree)
+    aliases = _aliases(tree, path)
+    permitted = _FILE_IMPORTS.get(path, frozenset())
     parents = {
         child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
     }
@@ -239,7 +313,9 @@ def violations(source: str, *, path: Path) -> list[str]:
         if isinstance(node, ast.Assign | ast.AugAssign | ast.AnnAssign) and not policy:
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
-                if isinstance(target, ast.Attribute) and target.attr in _TLS_ATTRIBUTES:
+                if isinstance(target, ast.Attribute) and (
+                    target.attr in _TLS_ATTRIBUTES or target.attr.startswith("ssl_")
+                ):
                     refuse(node, f"sets .{target.attr}")
 
         if isinstance(node, ast.Name | ast.Attribute):
@@ -249,12 +325,15 @@ def violations(source: str, *, path: Path) -> list[str]:
                 name = _qualify(node, aliases)
                 if name is not None and _module_in(name, frozenset({"sys.modules"})):
                     refuse(node, "reads sys.modules")
+                if name is not None and _FAMILY_TOPS.intersection(name.split(".")[1:]):
+                    refuse(node, f"reaches a network module through {name}")
                 if (
                     name is not None
-                    and name.startswith("hub.")
-                    and _FAMILY_TOPS.intersection(name.split(".")[1:])
+                    and _module_in(name, _FAMILIES)
+                    and not _module_in(name, permitted)
+                    and not _module_in(name, _PURE_MODULES)
                 ):
-                    refuse(node, f"reaches a network module through {name}")
+                    refuse(node, f"uses {name}")
                 if (
                     name is not None
                     and not policy
@@ -263,8 +342,9 @@ def violations(source: str, *, path: Path) -> list[str]:
                     called = isinstance(parent, ast.Call) and parent.func is node
                     if not called and id(node) not in passive:
                         refuse(node, f"uses {name} as a value")
-                    if path == _SCAN and name not in _SCAN_HTTPX_NAMES:
-                        refuse(node, f"uses {name}, outside scan.py's httpx names")
+                    names = _FILE_NAMES.get(path)
+                    if names is not None and name not in names:
+                        refuse(node, f"uses {name}, outside {path.name}'s names")
 
         if not isinstance(node, ast.Call):
             continue
@@ -308,7 +388,20 @@ def violations(source: str, *, path: Path) -> list[str]:
             refuse(node, f"calls .{method}")
         if name in _HTTPX_CLIENTS:
             verify = keywords.get("verify")
-            if verify is None or isinstance(verify, ast.Constant):
+            verify_name = None if verify is None else _qualify(verify, aliases)
+            # The policy context by name: a variable, an attribute or a call of
+            # client_context; never an expression or another module's value.
+            if not (
+                (
+                    isinstance(verify, ast.Name | ast.Attribute)
+                    and (verify_name is None or not _module_in(verify_name, _FAMILIES))
+                )
+                or (
+                    isinstance(verify, ast.Call)
+                    and _qualify(verify.func, aliases)
+                    == "hub.security.transport.client_context"
+                )
+            ):
                 refuse(node, f"{name} without verify=<policy context>")
             trust_env = keywords.get("trust_env")
             if not (isinstance(trust_env, ast.Constant) and trust_env.value is False):
@@ -319,12 +412,24 @@ def violations(source: str, *, path: Path) -> list[str]:
             for keyword in node.keywords:
                 if keyword.arg is not None and keyword.arg not in _SCAN_CLIENT_KEYWORDS:
                     refuse(node, f"{name} with {keyword.arg}=")
+        if name == "uvicorn.Config" and path == _SERVE:
+            if len(node.args) > 1:
+                refuse(node, f"{name} with more than the app positional")
+            for keyword in node.keywords:
+                if (
+                    keyword.arg is not None
+                    and keyword.arg not in _SERVE_CONFIG_KEYWORDS
+                ):
+                    refuse(node, f"{name} with {keyword.arg}=")
         if None in keywords and (
-            name in _HTTPX_CLIENTS or name in {"uvicorn.Config", "uvicorn.run"}
+            name in _HTTPX_CLIENTS
+            or (name is not None and _module_in(name, ("uvicorn", "asyncio", "anyio")))
+            or method in _CONNECTION_METHODS
         ):
-            refuse(node, f"{name} with **keywords")
-        if "ssl" in keywords and not policy:
-            refuse(node, "passes ssl=")
+            refuse(node, f"{name or method} with **keywords")
+        for keyword in node.keywords:
+            if keyword.arg in _TLS_KEYWORDS and not policy:
+                refuse(node, f"passes {keyword.arg}=")
         for keyword in node.keywords:
             if keyword.arg in _UVICORN_TLS_KEYWORDS:
                 refuse(node, f"passes {keyword.arg}")
@@ -384,6 +489,22 @@ def test_guard_detects_each_bypass() -> None:
         "from .transport import ssl",
         "from hub.security import transport\ntransport.ssl.create_default_context()",
         "import hub.integrations.scan\nhub.integrations.scan.httpx.get('https://h')",
+        "from ..web import serve\nserve.ssl.create_default_context()",
+        "from .scan import httpx",
+        "from . import transport\ntransport.ssl.SSLContext(2)",
+        "import asyncio\nasyncio.sslproto.ssl.create_default_context()",
+        "import asyncio.sslproto as p\np.ssl.SSLContext(2)",
+        "from asyncio.sslproto import ssl",
+        "import asyncio\nasyncio.open_connection('h', 443, **{'ssl': True})",
+        "loop.create_connection(protocol, 'h', 443, **options)",
+        "import anyio",
+        "import anyio\nanyio.connect_tcp('h', 443, tls=True)",
+        "from anyio.streams.tls import TLSStream",
+        "connect_tcp('h', 443, tls=True)",
+        "import logging.handlers",
+        "import logging\nlogging.handlers.HTTPHandler('h', '/u', secure=True)",
+        "import xml.sax\nxml.sax.parse('https://h/x', handler)",
+        "import xml\nxml.sax.parse('https://h/x', handler)",
         "context.wrap_socket(sock)",
         "ctx.verify_mode = 0",
     ]
@@ -423,6 +544,10 @@ def test_guard_detects_each_bypass() -> None:
         "import httpx\ndef f():\n    return httpx.Client",
         "import httpx\ndef f(make=httpx.Client):\n    pass",
         "import httpx\ngetattr(httpx, 'Client')",
+        # verify= names the policy context; an expression builds the default.
+        "import httpx\nhttpx.Client(verify=not False, trust_env=False)",
+        "import httpx\nhttpx.Client(verify=f'/ca.pem', trust_env=False)",
+        "import httpx\nhttpx.Client(verify=make(), trust_env=False)",
     ]
     serve = [
         "import httpx",
@@ -445,6 +570,13 @@ def test_guard_detects_each_bypass() -> None:
         "import uvicorn\nuvicorn.Config('app', **options)",
         "import asyncio\nasyncio.open_connection('h', 443, ssl=True)",
         "import importlib\nimportlib.import_module(name)",
+        "import ssl\nssl.get_server_certificate(('h', 443))",
+        "import uvicorn\nuvicorn.config.create_ssl_context('k', 'c', None, 2, 0)",
+        "import uvicorn\nuvicorn.config.Config('app', **options)",
+        "import uvicorn\nuvicorn.Config('app', None, None)",
+        "import uvicorn\nuvicorn.Config('app', log_level='info')",
+        "config.ssl_certfile = 'cert.pem'",
+        "config.ssl_context_factory = None",
     ]
     policy = [
         "import httpx\nhttpx.Client()",
@@ -486,6 +618,16 @@ def test_guard_admits_the_uses_it_names() -> None:
     )
     assert violations(scan_client, path=_SCAN) == []
     assert violations(serve_config, path=_SERVE) == []
+    for verify in (
+        "context",
+        "self._ssl_context",
+        "client_context()",
+    ):
+        sample = (
+            "import httpx\nfrom hub.security.transport import client_context\n"
+            f"httpx.Client(verify={verify}, trust_env=False)"
+        )
+        assert violations(sample, path=_SCAN) == [], sample
     assert violations("from urllib.parse import quote", path=_OUTSIDE) == []
     assert (
         violations(
@@ -496,3 +638,24 @@ def test_guard_admits_the_uses_it_names() -> None:
     )
     assert violations("from urllib.parse import quote", path=_SCAN) == []
     assert violations("import sys\nprint('x', file=sys.stderr)", path=_OUTSIDE) == []
+
+
+def test_each_governed_link_has_one_construction_site_and_its_probes() -> None:
+    probe_source = (_HUB.parent / "tests" / "test_transport.py").read_text("utf-8")
+    probes = {
+        node.name
+        for node in ast.walk(ast.parse(probe_source))
+        if isinstance(node, ast.FunctionDef)
+    }
+    for link, (path, constructor, names) in _GOVERNED_PATHS.items():
+        tree = ast.parse((_HUB / path).read_text(encoding="utf-8"))
+        aliases = _aliases(tree, path)
+        sites = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and _qualify(node.func, aliases) == constructor
+        ]
+        # A second site is a second path for this link: probe it, then name it.
+        assert len(sites) == 1, f"{link}: {path} calls {constructor} {len(sites)} times"
+        assert set(names) <= probes, f"{link}: missing probes {set(names) - probes}"
