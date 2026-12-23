@@ -518,6 +518,7 @@ _LOADERS = frozenset(
         "from_public_bytes",
         "load_der_public_key",
         "load_pem_public_key",
+        "load_ssh_public_identity",
         "load_ssh_public_key",
         "VerifyKey",
     }
