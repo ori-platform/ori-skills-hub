@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 import pytest
-from alembic import command
+from alembic import command, op
 from alembic.config import Config
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import delete, func, insert, select, update
@@ -618,6 +618,70 @@ def test_migration_refuses_a_fingerprint_it_would_reassign(
         ).fetchone()
     assert revision == (_PRE_IDENTITY_REVISION,)
     assert _author_key_state(database_path) == before
+
+
+def _schema_and_key_state(
+    database_path: Path,
+) -> tuple[object, ...]:
+    with sqlite3.connect(database_path) as connection:
+        triggers = sorted(
+            connection.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+            ).fetchall()
+        )
+        revision = connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchall()
+    return (revision, triggers, _author_key_state(database_path))
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize("failing_create", [1, 3])
+def test_identity_fingerprint_migration_is_atomic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    direction: str,
+    failing_create: int,
+) -> None:
+    database_path = tmp_path / "identity-atomic.db"
+    monkeypatch.setenv("HUB_DATABASE_URL", f"sqlite:///{database_path}")
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    command.upgrade(config, _PRE_IDENTITY_REVISION)
+    key = _public_key(bytes([2]) * 32)
+    assert base64.b64decode(key)[31] & 0x80
+    _seed_pre_identity_history(
+        database_path,
+        monkeypatch,
+        [
+            ("first", "register", key),
+            ("first", "rotate", _public_key(bytes([3]) * 32)),
+        ],
+    )
+    target = "head" if direction == "upgrade" else _PRE_IDENTITY_REVISION
+    if direction == "downgrade":
+        command.upgrade(config, "head")
+    before = _schema_and_key_state(database_path)
+
+    execute = op.execute
+    creates: list[str] = []
+
+    def fail_after_the_drops(sqltext: Any, *args: Any, **kwargs: Any) -> None:
+        if str(sqltext).lstrip().startswith("CREATE TRIGGER"):
+            creates.append(str(sqltext))
+            if len(creates) == failing_create:
+                raise RuntimeError("injected failure after the trigger drops")
+        execute(sqltext, *args, **kwargs)
+
+    migrate = command.upgrade if direction == "upgrade" else command.downgrade
+    with monkeypatch.context() as patch:
+        patch.setattr(op, "execute", fail_after_the_drops)
+        with pytest.raises(RuntimeError, match="injected failure"):
+            migrate(config, target)
+
+    assert len(creates) == failing_create
+    assert _schema_and_key_state(database_path) == before
+    migrate(config, target)
+    assert _schema_and_key_state(database_path) != before
 
 
 def test_hub_007_migration_refuses_to_discard_publication_provenance(

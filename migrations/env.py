@@ -8,9 +8,10 @@ from __future__ import annotations
 import asyncio
 from logging.config import fileConfig
 from os import environ
+from typing import Any
 
 from alembic import context
-from sqlalchemy import Connection, pool
+from sqlalchemy import Connection, event, pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from hub.db._models import Base
@@ -57,6 +58,18 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
+def _leave_transactions_to_sqlalchemy(
+    dbapi_connection: Any, _connection_record: Any
+) -> None:
+    # pysqlite opens a transaction only before DML, so DDL commits on its own.
+    # With pysqlite's handling off, the BEGIN below covers DDL and DML alike.
+    dbapi_connection.isolation_level = None
+
+
+def _begin_transaction(connection: Connection) -> None:
+    connection.exec_driver_sql("BEGIN")
+
+
 async def run_async_migrations() -> None:
     """Create an async engine and execute migrations."""
 
@@ -65,6 +78,13 @@ async def run_async_migrations() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
+    if connectable.dialect.name == "sqlite":
+        # SQLAlchemy's documented pysqlite recipe: each migration runs as one
+        # SQLite transaction, so a failure leaves no partial schema change.
+        event.listen(
+            connectable.sync_engine, "connect", _leave_transactions_to_sqlalchemy
+        )
+        event.listen(connectable.sync_engine, "begin", _begin_transaction)
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)
     await connectable.dispose()

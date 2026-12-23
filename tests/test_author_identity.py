@@ -1498,6 +1498,73 @@ def test_author_router_rejects_weak_admin_authority(tmp_path: Path) -> None:
     _run(scenario())
 
 
+def test_author_routes_answer_a_negated_key_with_conflict(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        database, _repository, service, _clock = await _setup(tmp_path)
+        app = create_app(
+            author_identity_service=service,
+            admin_api_key=_ADMIN_KEY,
+            admin_actor_id=_ADMIN_ACTOR,
+            author_registration_enabled=True,
+        )
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="https://hub.test",
+            ) as client:
+                registered = await client.post(
+                    "/api/authors/register",
+                    headers=_admin_headers("api-register"),
+                    json={
+                        "external_subject": "github:123",
+                        "display_handle": "ori-author",
+                        "public_key_b64": _KEY_ONE,
+                    },
+                )
+                assert registered.status_code == 201
+                author_id = registered.json()["author"]["author_id"]
+
+                second = await client.post(
+                    "/api/authors/register",
+                    headers=_admin_headers("api-register-negated"),
+                    json={
+                        "external_subject": "github:456",
+                        "display_handle": "negated-author",
+                        "public_key_b64": _negated(_KEY_ONE),
+                    },
+                )
+                assert second.status_code == 409
+
+                rotated = await client.post(
+                    f"/api/authors/{author_id}/keys/rotate",
+                    headers=_admin_headers("api-key-rotate"),
+                    json={
+                        "public_key_b64": _KEY_TWO,
+                        "reason": "scheduled signing-key rotation",
+                        "expected_identity_revision": 1,
+                    },
+                )
+                assert rotated.status_code == 200
+                for suffix, key in (
+                    ("negated-revoked", _negated(_KEY_ONE)),
+                    ("negated-active", _negated(_KEY_TWO)),
+                ):
+                    reuse = await client.post(
+                        f"/api/authors/{author_id}/keys/rotate",
+                        headers=_admin_headers(f"api-key-rotate-{suffix}"),
+                        json={
+                            "public_key_b64": key,
+                            "reason": "rotate to a known key's negation",
+                            "expected_identity_revision": 2,
+                        },
+                    )
+                    assert reuse.status_code == 409
+        finally:
+            await database.dispose()
+
+    _run(scenario())
+
+
 def test_admin_endpoints_complete_rotation_and_revocation_lifecycle(
     tmp_path: Path,
 ) -> None:
