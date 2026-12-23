@@ -1,10 +1,11 @@
 # Copyright 2026 Ori Nexus Systems LTD
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure validation for the Ori skill package contract.
+"""Pure validation for the Ori skill package contract, skills-package/v2.
 
-This module mirrors the contract implemented by runtime v2 without importing
-runtime or SDK internals. Validation operates only on already-decoded metadata;
+This module mirrors the contract as ori-runtime v2.4.0 and later implement it,
+with the v3 rules those runtimes already enforce, without importing runtime or
+SDK internals. Validation operates only on already-decoded metadata;
 it never opens, imports, or executes package files such as ``hooks.py``.
 """
 
@@ -67,6 +68,24 @@ _MAX_ACTIONS_PER_TRIGGER: Final = 16
 _MAX_DEFAULT_REFERENCES: Final = 256
 _MAX_PROMPTS: Final = 64
 _MAX_CONFIG_ENTRIES: Final = 256
+
+# The skills ori-runtime ships, v2.4.0 through v2.5.2: a community skill may not
+# take one's name, which the runtime refuses at load. The runtime reads its own
+# installed list, so a skill it adds later is not covered until this follows.
+_RUNTIME_SKILL_NAMES: Final = frozenset(
+    {
+        "battery-lifecycle-observer",
+        "energy-anomaly-detector",
+        "hvac-refrigerant-monitor",
+        "pc-network-threat-monitor",
+        "pc-system-health",
+        "prosumer-energy-advisor",
+        "retail-occupancy-optimizer",
+        "site-safety-ppe",
+        "solar-performance-monitor",
+        "template",
+    }
+)
 
 # Names the rule engine gives the sensor reading; a skill's config may not use them.
 _RESERVED_CONFIG_NAMES: Final = frozenset(
@@ -540,6 +559,10 @@ def validate_skill_metadata(skill_yaml: object) -> SkillValidationResult:
         raise _invalid(
             "name must start with a letter or digit and use only letters, digits, "
             "dot, underscore and hyphen"
+        )
+    if name in _RUNTIME_SKILL_NAMES:
+        raise _invalid(
+            f"name {name!r} is the name of a skill that ships with the runtime"
         )
     version = _require_identity(root.get("version"), "version", _MAX_VERSION_CHARS)
     author = _require_identity(root.get("author"), "author", MAX_AUTHOR_CHARS)

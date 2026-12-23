@@ -150,3 +150,33 @@ def test_config_may_use_any_other_name(key: str) -> None:
     skill = _skill()
     skill["config"] = {key: 1}
     validate_skill_metadata(skill)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "battery-lifecycle-observer",
+        "energy-anomaly-detector",
+        "hvac-refrigerant-monitor",
+        "pc-network-threat-monitor",
+        "pc-system-health",
+        "prosumer-energy-advisor",
+        "retail-occupancy-optimizer",
+        "site-safety-ppe",
+        "solar-performance-monitor",
+        "template",
+    ],
+)
+def test_a_skill_may_not_take_the_name_of_one_the_runtime_ships(name: str) -> None:
+    skill = _skill()
+    skill["name"] = name
+    _refused(
+        skill, rf"^name '{name}' is the name of a skill that ships with the runtime"
+    )
+
+
+@pytest.mark.parametrize("name", ["pc-system-health-2", "Template", "site-safety"])
+def test_a_name_near_one_the_runtime_ships_is_admitted(name: str) -> None:
+    skill = _skill()
+    skill["name"] = name
+    validate_skill_metadata(skill)

@@ -38,7 +38,7 @@ Deferred production scope:
 
 Relevant contracts:
 
-- [`skills-package/v1`](https://github.com/ori-platform/ori-specs/blob/main/skills-package/v1.md)
+- [`skills-package/v2`](https://github.com/ori-platform/ori-specs/blob/main/skills-package/v2.md)
 - [`signing/v1`](https://github.com/ori-platform/ori-specs/blob/main/signing/v1.md)
 
 `GET /health` reports the Hub release version and its supported skill-package
