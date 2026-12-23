@@ -10,7 +10,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import NoReturn
 
-from sqlalchemy import Select, insert, literal, or_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    LargeBinary,
+    Select,
+    and_,
+    cast,
+    func,
+    insert,
+    literal,
+    literal_column,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,16 +55,35 @@ _MAX_AUDIT_REASON_CHARS = 1024
 
 @dataclass(frozen=True)
 class PublicSkillVersion:
-    """Public, listed-only publication data for Hub read endpoints."""
+    """A listed version's artifact identity, for the public download."""
 
     name: str
     version: str
-    author: str
-    downloads: int
-    created_at: datetime
     artifact_digest: str
     artifact_signature: str
-    byte_size: int
+
+
+@dataclass(frozen=True)
+class ListedVersionPosition:
+    """A listed version and its place in the order the Hub listed versions.
+
+    ``position`` is the storage row id of the version's ``listed`` audit
+    record. The audit table is append-only and a version is listed at most
+    once, so positions grow in the order versions were first listed. Its
+    limit: the table has no INTEGER PRIMARY KEY, so a ``VACUUM`` or a rebuild
+    of ``skill_transition_audit`` may renumber rows; positions, and the detail
+    cursors that carry them, hold only while neither runs.
+    """
+
+    version: str
+    position: int
+
+
+_MAX_PUBLIC_NAME_CHARS = 64
+#: The row id of a transition audit record: its insertion order.
+_LISTING_POSITION: ColumnElement[int] = literal_column(
+    "skill_transition_audit.rowid", type_=Integer
+)
 
 
 @dataclass(frozen=True)
@@ -358,8 +391,8 @@ class HubRepository:
         statement = (
             update(SkillVersionModel)
             .where(
-                SkillVersionModel.name == _required(name, "name"),
-                SkillVersionModel.version == _required(version, "version"),
+                SkillVersionModel.name == name,
+                SkillVersionModel.version == version,
                 SkillVersionModel.status == SkillStatus.LISTED.value,
             )
             .values(downloads=SkillVersionModel.downloads + 1)
@@ -383,16 +416,75 @@ class HubRepository:
                 session=session, name=name, version=version
             )
 
-    async def list_listed_skills(self, *, limit: int) -> list[PublicSkillVersion]:
-        if not 1 <= limit <= 100:
-            raise ValueError("limit must be between 1 and 100")
+    async def list_listed_names(self, *, after: str | None, limit: int) -> list[str]:
+        """Listed names in ascending byte order, after ``after`` when given."""
+
+        if not 1 <= limit <= 101:
+            raise ValueError("limit must be between 1 and 101")
+        statement = select(SkillVersionModel.name).where(
+            SkillVersionModel.status == SkillStatus.LISTED.value,
+            # skills-hub-api/v1 *Name*: a name outside its grammar is one no v1
+            # read can reach, so the list does not show it. GLOB is SQLite's
+            # case-sensitive, byte-wise pattern match. SQLite's GLOB and text
+            # length() stop at a NUL; equal text and byte lengths rule a NUL
+            # out, so the patterns judge the whole name.
+            func.length(SkillVersionModel.name) <= _MAX_PUBLIC_NAME_CHARS,
+            func.length(SkillVersionModel.name)
+            == func.length(cast(SkillVersionModel.name, LargeBinary)),
+            SkillVersionModel.name.op("GLOB", is_comparison=True)("[A-Za-z0-9]*"),
+            ~SkillVersionModel.name.op("GLOB", is_comparison=True)("*[^A-Za-z0-9._-]*"),
+        )
+        if after is not None:
+            statement = statement.where(SkillVersionModel.name > after)
+        async with self._database.transaction() as session:
+            result = await session.scalars(
+                statement.distinct().order_by(SkillVersionModel.name).limit(limit)
+            )
+            return list(result)
+
+    async def name_is_listed(self, *, name: str) -> bool:
+        """Whether at least one version of exactly this name is listed."""
+
+        async with self._database.transaction() as session:
+            result = await session.scalars(
+                select(SkillVersionModel.id)
+                .where(
+                    SkillVersionModel.name == name,
+                    SkillVersionModel.status == SkillStatus.LISTED.value,
+                )
+                .limit(1)
+            )
+            return result.first() is not None
+
+    async def list_listed_version_positions(
+        self, *, name: str, after: int | None, limit: int
+    ) -> list[ListedVersionPosition]:
+        """A name's listed versions, oldest listing first, after ``after``."""
+
+        if not 1 <= limit <= 101:
+            raise ValueError("limit must be between 1 and 101")
+        statement = self._listed_positions_statement(name)
+        if after is not None:
+            statement = statement.where(_LISTING_POSITION > after)
         async with self._database.transaction() as session:
             result = await session.execute(
-                self._listed_skill_statement()
-                .order_by(SkillVersionModel.name, SkillVersionModel.version.desc())
-                .limit(limit)
+                statement.order_by(_LISTING_POSITION).limit(limit)
             )
-            return self._public_skill_versions(result.all())
+            return [
+                ListedVersionPosition(version=version, position=int(position))
+                for version, position in result.all()
+            ]
+
+    async def listed_position_exists(self, *, name: str, position: int) -> bool:
+        """Whether ``position`` is the listing of a version of ``name`` still listed."""
+
+        async with self._database.transaction() as session:
+            result = await session.execute(
+                self._listed_positions_statement(name)
+                .where(_LISTING_POSITION == position)
+                .limit(1)
+            )
+            return result.first() is not None
 
     async def list_pending_reviews(self, *, limit: int) -> list[PendingSkillReview]:
         if not 1 <= limit <= 100:
@@ -434,24 +526,29 @@ class HubRepository:
                 for skill, author, artifact, scan_job in result.all()
             ]
 
-    async def list_listed_versions(self, *, name: str) -> list[PublicSkillVersion]:
-        clean_name = _required(name, "name")
+    async def version_is_unlisted(self, *, name: str, version: str) -> bool:
+        """Whether exactly this version was listed and has been withdrawn."""
+
         async with self._database.transaction() as session:
-            result = await session.execute(
-                self._listed_skill_statement()
-                .where(SkillVersionModel.name == clean_name)
-                .order_by(SkillVersionModel.version.desc())
+            result = await session.scalars(
+                select(SkillVersionModel.id)
+                .where(
+                    SkillVersionModel.name == name,
+                    SkillVersionModel.version == version,
+                    SkillVersionModel.status == SkillStatus.UNLISTED.value,
+                )
+                .limit(1)
             )
-            return self._public_skill_versions(result.all())
+            return result.first() is not None
 
     async def get_listed_skill(self, *, name: str, version: str) -> PublicSkillVersion:
-        clean_name = _required(name, "name")
-        clean_version = _required(version, "version")
+        """The listed version of exactly this name and version, never trimmed."""
+
         async with self._database.transaction() as session:
             result = await session.execute(
                 self._listed_skill_statement().where(
-                    SkillVersionModel.name == clean_name,
-                    SkillVersionModel.version == clean_version,
+                    SkillVersionModel.name == name,
+                    SkillVersionModel.version == version,
                 )
             )
             records = self._public_skill_versions(result.all())
@@ -522,35 +619,43 @@ class HubRepository:
         return skill
 
     @staticmethod
-    def _listed_skill_statement() -> Select[
-        SkillVersionModel, AuthorModel, ArtifactModel
-    ]:
+    def _listed_skill_statement() -> Select[SkillVersionModel, ArtifactModel]:
         return (
-            select(SkillVersionModel, AuthorModel, ArtifactModel)
-            .join(AuthorModel, AuthorModel.id == SkillVersionModel.author_id)
+            select(SkillVersionModel, ArtifactModel)
             .join(ArtifactModel, ArtifactModel.id == SkillVersionModel.artifact_id)
             .where(SkillVersionModel.status == SkillStatus.LISTED.value)
         )
 
     @staticmethod
-    def _public_skill_versions(
-        rows: Sequence[tuple[SkillVersionModel, AuthorModel, ArtifactModel]],
-    ) -> list[PublicSkillVersion]:
-        records: list[PublicSkillVersion] = []
-        for skill, author, artifact in rows:
-            records.append(
-                PublicSkillVersion(
-                    name=skill.name,
-                    version=skill.version,
-                    author=author.display_handle,
-                    downloads=skill.downloads,
-                    created_at=skill.created_at,
-                    artifact_digest=artifact.artifact_digest,
-                    artifact_signature=artifact.artifact_signature,
-                    byte_size=artifact.byte_size,
-                )
+    def _listed_positions_statement(name: str) -> Select[str, int]:
+        return (
+            select(SkillVersionModel.version, _LISTING_POSITION)
+            .join(
+                SkillTransitionAuditModel,
+                and_(
+                    SkillTransitionAuditModel.skill_version_id == SkillVersionModel.id,
+                    SkillTransitionAuditModel.new_status == SkillStatus.LISTED.value,
+                ),
             )
-        return records
+            .where(
+                SkillVersionModel.name == name,
+                SkillVersionModel.status == SkillStatus.LISTED.value,
+            )
+        )
+
+    @staticmethod
+    def _public_skill_versions(
+        rows: Sequence[tuple[SkillVersionModel, ArtifactModel]],
+    ) -> list[PublicSkillVersion]:
+        return [
+            PublicSkillVersion(
+                name=skill.name,
+                version=skill.version,
+                artifact_digest=artifact.artifact_digest,
+                artifact_signature=artifact.artifact_signature,
+            )
+            for skill, artifact in rows
+        ]
 
     async def _raise_transition_failure(
         self,

@@ -23,6 +23,7 @@ from hub.security.signing import (
     ArtifactSignatureMetadata,
     _load_public_key,
     _sign_artifact,
+    _sign_digest_statement,
     _sign_manifest,
 )
 
@@ -103,6 +104,18 @@ class HubSigningKeys:
 
     def sign_artifact(self, artifact_bytes: bytes) -> ArtifactSignatureMetadata:
         return _sign_artifact(artifact_bytes, self.__artifact_private_key)
+
+    def sign_digest_statement(
+        self, *, name: str, version: str, artifact_sha256: str
+    ) -> dict[str, object]:
+        """A signing/v3 digest statement, signed by the Hub artifact anchor."""
+
+        return _sign_digest_statement(
+            name=name,
+            version=version,
+            artifact_sha256=artifact_sha256,
+            private_key=self.__artifact_private_key,
+        )
 
 
 def _decode_private_seed(value: str, *, profile: str) -> bytes:
