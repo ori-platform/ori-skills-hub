@@ -1,0 +1,10 @@
+{
+  "source_repository": "ori-platform/ori-specs",
+  "source_path": "skills-package/vectors",
+  "source_commit": "cfdcca59f1ac9649dea4a37b897581a32766c893",
+  "contract_version": "v3",
+  "note": "Vendored byte for byte from the source commit; never edited here. The digest detects a local edit; the source commit is the provenance trail.",
+  "files": {
+    "field-types.json": "cbfdd482937bba807e419d994e89b5f8c5f8007829ee552cefdf7da22d8122f6"
+  }
+}

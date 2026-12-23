@@ -29,6 +29,11 @@ _HISTORY_PLACEHOLDER_RE: Final = re.compile(r"\{history\.[^{}]+\}")
 _MANUAL_REVIEW_TIERS: Final = frozenset({"C", "D"})
 
 
+# skills-package/v3 *Field types*.
+_MAX_CONDITION_CHARS = 4096
+_MAX_COOLDOWN_SECONDS = 86_400
+
+
 @dataclass(frozen=True, slots=True)
 class SkillValidationResult:
     """Identity and authority facts derived from a valid skill package."""
@@ -181,9 +186,9 @@ def _parse_sensors(value: object) -> None:
         if sensor_type in seen_sensor_types:
             raise _invalid(f"duplicate sensor type {sensor_type!r}")
         seen_sensor_types.add(sensor_type)
-        protocol = sensor.get("protocol")
-        if protocol is not None:
-            _require_string(protocol, f"{field}.protocol", identifier=True)
+        # null is not a value: a present member is typed, whatever it holds.
+        if "protocol" in sensor:
+            _require_string(sensor["protocol"], f"{field}.protocol", identifier=True)
 
 
 def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
@@ -203,15 +208,25 @@ def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
             trigger.get("action_tier"),
             f"triggers[{name}].action_tier",
         )
-        _require_string(
+        condition = _require_string(
             trigger.get("condition", ""),
             f"triggers[{name}].condition",
             non_empty=False,
         )
-        _require_int(
+        if len(condition) > _MAX_CONDITION_CHARS:
+            raise _invalid(
+                f"triggers[{name}].condition must be at most "
+                f"{_MAX_CONDITION_CHARS} characters"
+            )
+        cooldown = _require_int(
             trigger.get("cooldown_seconds", 0),
             f"triggers[{name}].cooldown_seconds",
         )
+        if not 0 <= cooldown <= _MAX_COOLDOWN_SECONDS:
+            raise _invalid(
+                f"triggers[{name}].cooldown_seconds must be from 0 to "
+                f"{_MAX_COOLDOWN_SECONDS}"
+            )
 
         escalation_default = "rule" if tier == "D" else "local_slm"
         escalation = _require_string(
@@ -234,13 +249,18 @@ def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
             raise _invalid(f"trigger {name!r} sets bypass_llm=true outside Tier D")
 
         reasoning_policy: str | None = None
-        raw_reasoning_policy = trigger.get("reasoning_policy")
-        if raw_reasoning_policy is not None:
-            reasoning_policy = _require_string(
-                raw_reasoning_policy,
-                f"triggers[{name}].reasoning_policy",
-                identifier=True,
+        if "reasoning_policy" in trigger:
+            # "" is the member's default: no policy.
+            reasoning_policy = (
+                _require_string(
+                    trigger["reasoning_policy"],
+                    f"triggers[{name}].reasoning_policy",
+                    non_empty=False,
+                    identifier=True,
+                )
+                or None
             )
+        if reasoning_policy is not None:
             if reasoning_policy != "post_action":
                 raise _invalid(
                     f"trigger {name!r} has unsupported "
@@ -307,7 +327,7 @@ def _parse_actions(
             raise _invalid(f"duplicate action name {name!r}")
         action_tiers[name] = _require_action_tier(
             action.get("tier"),
-            f"{field}.tier",
+            f"actions.available[{name}].tier",
         )
 
     defaults = _require_mapping(actions.get("defaults"), "actions.defaults")
@@ -418,9 +438,8 @@ def validate_skill_metadata(skill_yaml: object) -> SkillValidationResult:
     version = _require_string(root.get("version"), "version", identifier=True)
     author = _require_string(root.get("author"), "author", identifier=True)
 
-    signature = root.get("signature")
-    if signature is not None:
-        _require_string(signature, "signature", identifier=True)
+    if "signature" in root:
+        _require_string(root["signature"], "signature", identifier=True)
 
     _parse_sensors(root.get("sensors_required", []))
     triggers = _parse_triggers(root.get("triggers"))
