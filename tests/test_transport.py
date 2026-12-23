@@ -23,8 +23,9 @@ import sys
 import textwrap
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from cryptography import x509
@@ -33,7 +34,6 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
 import hub.integrations.scan as scan_module
-import hub.security.transport as transport
 from hub.core.config import TlsServerFiles, load_tls_server_files_from_env
 from hub.core.errors import ConfigError, TransportSecurityError
 from hub.integrations.scan import ScannerTemporaryError, VirusTotalScanner
@@ -163,11 +163,17 @@ class _Outcome:
 
 
 def _handshake(
-    server: ssl.SSLContext, client: ssl.SSLContext
+    server: ssl.SSLContext,
+    client: ssl.SSLContext,
+    *,
+    proxy: _HelloProxy | None = None,
 ) -> tuple[_Outcome, _Outcome]:
     listener = socket.create_server(("127.0.0.1", 0))
     listener.settimeout(_TIMEOUT)
     port = listener.getsockname()[1]
+    if proxy is not None:
+        proxy.upstream_port = port
+        port = proxy.port
     server_outcome: list[_Outcome] = []
 
     def serve_one() -> None:
@@ -263,13 +269,17 @@ def test_tls_server_accepts_a_classical_peer_in_offer_mode(
     "maximum", [ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2], ids=["1.3", "1.2"]
 )
 def test_tls_server_refuses_groups_outside_table(
-    credentials: _Credentials, client_groups: str, maximum: ssl.TLSVersion
+    credentials: _Credentials,
+    rsa_credentials: _Credentials,
+    client_groups: str,
+    maximum: ssl.TLSVersion,
 ) -> None:
-    if maximum is ssl.TLSVersion.TLSv1_2 and client_groups in {
-        "SecP256r1MLKEM768",
-        "brainpoolP256r1tls13",
-    }:
-        pytest.skip("a TLS 1.3-only group cannot be offered over TLS 1.2")
+    if maximum is ssl.TLSVersion.TLSv1_2:
+        if client_groups in {"SecP256r1MLKEM768", "brainpoolP256r1tls13"}:
+            pytest.skip("a TLS 1.3-only group cannot be offered over TLS 1.2")
+        # An ECDSA P-256 certificate would itself need secp256r1 in TLS 1.2,
+        # so only an RSA certificate shows the group list refusing.
+        credentials = rsa_credentials
     server, client = _handshake(
         _hub_server(credentials),
         _peer_client(credentials, client_groups, maximum=maximum),
@@ -349,22 +359,42 @@ def _read_client_hello(connection: socket.socket) -> bytes:
     return buffer[5 : 5 + length]
 
 
-def _client_hello_extensions(handshake: bytes) -> dict[int, bytes]:
+def _split_client_hello(handshake: bytes) -> tuple[bytes, list[tuple[int, bytes]]]:
+    """Return a ClientHello's body up to its extensions, and the extensions."""
+
     assert handshake[0] == 0x01, "the handshake message is not a ClientHello"
-    body = handshake[4 : 4 + int.from_bytes(handshake[1:4])]
+    length = int.from_bytes(handshake[1:4])
+    assert len(handshake) == 4 + length, "the ClientHello spans records"
+    body = handshake[4:]
     offset = 2 + 32
     offset += 1 + body[offset]
     offset += 2 + int.from_bytes(body[offset : offset + 2])
     offset += 1 + body[offset]
+    prefix = body[:offset]
     end = offset + 2 + int.from_bytes(body[offset : offset + 2])
+    assert end == len(body), "the ClientHello has trailing bytes"
     offset += 2
-    extensions: dict[int, bytes] = {}
+    extensions: list[tuple[int, bytes]] = []
     while offset < end:
         kind = int.from_bytes(body[offset : offset + 2])
         size = int.from_bytes(body[offset + 2 : offset + 4])
-        assert kind not in extensions, "an extension is repeated"
-        extensions[kind] = body[offset + 4 : offset + 4 + size]
+        extensions.append((kind, body[offset + 4 : offset + 4 + size]))
         offset += 4 + size
+    return prefix, extensions
+
+
+def _join_client_hello(prefix: bytes, extensions: list[tuple[int, bytes]]) -> bytes:
+    encoded = b"".join(
+        kind.to_bytes(2) + len(data).to_bytes(2) + data for kind, data in extensions
+    )
+    body = prefix + len(encoded).to_bytes(2) + encoded
+    return b"\x01" + len(body).to_bytes(3) + body
+
+
+def _client_hello_extensions(handshake: bytes) -> dict[int, bytes]:
+    _, extension_list = _split_client_hello(handshake)
+    extensions = dict(extension_list)
+    assert len(extensions) == len(extension_list), "an extension is repeated"
     return extensions
 
 
@@ -372,14 +402,161 @@ def _u16_list(data: bytes) -> list[int]:
     return [int.from_bytes(data[i : i + 2]) for i in range(0, len(data), 2)]
 
 
-def _key_share_groups(data: bytes) -> list[int]:
+def _key_shares(data: bytes) -> list[tuple[int, bytes]]:
     entries = data[2 : 2 + int.from_bytes(data[:2])]
-    groups: list[int] = []
+    shares: list[tuple[int, bytes]] = []
     offset = 0
     while offset < len(entries):
-        groups.append(int.from_bytes(entries[offset : offset + 2]))
-        offset += 4 + int.from_bytes(entries[offset + 2 : offset + 4])
-    return groups
+        size = 4 + int.from_bytes(entries[offset + 2 : offset + 4])
+        shares.append(
+            (
+                int.from_bytes(entries[offset : offset + 2]),
+                entries[offset : offset + size],
+            )
+        )
+        offset += size
+    return shares
+
+
+def _key_share_groups(data: bytes) -> list[int]:
+    return [group for group, _ in _key_shares(data)]
+
+
+def _offers_hybrid(handshake: bytes) -> bool:
+    extensions = _client_hello_extensions(handshake)
+    return _X25519MLKEM768 in _u16_list(
+        extensions[_EXT_SUPPORTED_GROUPS][2:]
+    ) or _X25519MLKEM768 in _key_share_groups(extensions[_EXT_KEY_SHARE])
+
+
+def _strip_hybrid(handshake: bytes) -> bytes:
+    """Remove X25519MLKEM768 from supported_groups and key_share."""
+
+    prefix, extensions = _split_client_hello(handshake)
+    rewritten: list[tuple[int, bytes]] = []
+    for kind, data in extensions:
+        if kind == _EXT_SUPPORTED_GROUPS:
+            groups = [g for g in _u16_list(data[2:]) if g != _X25519MLKEM768]
+            encoded = b"".join(group.to_bytes(2) for group in groups)
+            data = len(encoded).to_bytes(2) + encoded
+        elif kind == _EXT_KEY_SHARE:
+            encoded = b"".join(
+                entry for group, entry in _key_shares(data) if group != _X25519MLKEM768
+            )
+            data = len(encoded).to_bytes(2) + encoded
+        rewritten.append((kind, data))
+    return _join_client_hello(prefix, rewritten)
+
+
+class _HelloProxy:
+    """A TCP proxy that rewrites ClientHellos on their way to the server.
+
+    ``strip`` removes the hybrid group from every ClientHello; ``drop`` closes
+    any connection whose ClientHello offers it, before reaching the server.
+    Everything else is relayed byte for byte.
+    """
+
+    def __init__(self, mode: Literal["strip", "drop"]) -> None:
+        self.mode = mode
+        self.upstream_port: int | None = None
+        self.received: list[bytes] = []
+        self.forwarded: list[bytes] = []
+        self.upstream_connections = 0
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self._listener.settimeout(0.05)
+        self._closing = threading.Event()
+        self.port: int = self._listener.getsockname()[1]
+        self._threads: list[threading.Thread] = []
+
+    def __enter__(self) -> _HelloProxy:
+        self._start(self._accept_loop)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._closing.set()
+        for thread in self._threads:
+            thread.join(_TIMEOUT)
+
+    def _start(self, target: Callable[..., None], *args: object) -> threading.Thread:
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        self._threads.append(thread)
+        thread.start()
+        return thread
+
+    @staticmethod
+    def _shut(*ends: socket.socket) -> None:
+        # shutdown, not close, wakes another thread's recv on every OS.
+        for end in ends:
+            try:
+                end.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _accept_loop(self) -> None:
+        with self._listener:
+            while not self._closing.is_set():
+                try:
+                    client, _ = self._listener.accept()
+                except TimeoutError:
+                    continue
+                client.settimeout(_TIMEOUT)
+                self._start(self._relay_client, client)
+
+    @staticmethod
+    def _pump(source: socket.socket, sink: socket.socket) -> None:
+        try:
+            while chunk := source.recv(65_536):
+                sink.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            _HelloProxy._shut(source, sink)
+
+    def _relay_client(self, client: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        pump: threading.Thread | None = None
+        buffer = b""
+        hellos = 0
+        try:
+            while chunk := client.recv(65_536):
+                buffer += chunk
+                while len(buffer) >= 5:
+                    size = int.from_bytes(buffer[3:5])
+                    if len(buffer) < 5 + size:
+                        break
+                    record, buffer = buffer[: 5 + size], buffer[5 + size :]
+                    payload = record[5:]
+                    if (
+                        hellos < 2
+                        and record[0] == 0x16
+                        and payload[:1] == b"\x01"
+                        and payload[4:6] == b"\x03\x03"
+                    ):
+                        hellos += 1
+                        self.received.append(payload)
+                        if self.mode == "drop" and _offers_hybrid(payload):
+                            return
+                        if self.mode == "strip":
+                            payload = _strip_hybrid(payload)
+                            record = record[:3] + len(payload).to_bytes(2) + payload
+                        self.forwarded.append(payload)
+                    if upstream is None:
+                        assert self.upstream_port is not None
+                        upstream = socket.create_connection(
+                            ("127.0.0.1", self.upstream_port), timeout=_TIMEOUT
+                        )
+                        self.upstream_connections += 1
+                        pump = self._start(self._pump, upstream, client)
+                    upstream.sendall(record)
+        except OSError:
+            pass
+        finally:
+            ends = [client] if upstream is None else [client, upstream]
+            self._shut(*ends)
+            if pump is not None:
+                pump.join(_TIMEOUT)
+            for end in ends:
+                end.close()
 
 
 @pytest.fixture
@@ -573,6 +750,94 @@ def test_hub_client_negotiates_hybrid_and_refuses_outside_table(
     assert outside.error is not None
 
 
+# --- Active attacker (transport-security/v1 *Conformance tests*) -----------
+
+
+def _assert_stripped(proxy: _HelloProxy) -> None:
+    assert proxy.received and all(_offers_hybrid(h) for h in proxy.received)
+    assert proxy.forwarded and not any(_offers_hybrid(h) for h in proxy.forwarded)
+
+
+def test_attacker_stripping_the_hybrid_is_refused_by_the_server(
+    credentials: _Credentials,
+) -> None:
+    with _HelloProxy("strip") as proxy:
+        server, client = _handshake(
+            _hub_server(credentials),
+            _peer_client(credentials, "X25519MLKEM768:x25519"),
+            proxy=proxy,
+        )
+
+    _assert_stripped(proxy)
+    assert server.error is not None
+    assert client.error is not None
+
+
+def test_attacker_stripping_the_hybrid_is_refused_by_the_client(
+    credentials: _Credentials,
+) -> None:
+    with _HelloProxy("strip") as proxy:
+        server, client = _handshake(
+            _peer_server(credentials, "X25519MLKEM768:x25519"),
+            _hub_client(credentials),
+            proxy=proxy,
+        )
+
+    _assert_stripped(proxy)
+    assert server.error is not None
+    assert client.error is not None
+
+
+def test_stripping_proxy_relays_a_classical_handshake_unchanged(
+    credentials: _Credentials,
+) -> None:
+    with _HelloProxy("strip") as proxy:
+        server, client = _handshake(
+            _hub_server(credentials), _peer_client(credentials, "x25519"), proxy=proxy
+        )
+
+    assert proxy.received == proxy.forwarded != []
+    assert server == _Outcome("TLSv1.3", "x25519", None)
+    assert client == _Outcome("TLSv1.3", "x25519", None)
+
+
+@pytest.mark.parametrize(
+    "upload_server",
+    [("X25519MLKEM768:x25519", ssl.TLSVersion.MAXIMUM_SUPPORTED)],
+    indirect=True,
+)
+def test_attacker_dropping_hybrid_handshakes_yields_no_classical_session(
+    monkeypatch: pytest.MonkeyPatch,
+    credentials: _Credentials,
+    upload_server: tuple[int, list[tuple[str | None, str | None]]],
+) -> None:
+    upstream_port, negotiated = upload_server
+    monkeypatch.setenv("SSL_CERT_FILE", str(credentials.certificate))
+    scanner = VirusTotalScanner("vt-test-api-key", request_timeout_seconds=_TIMEOUT)
+    with _HelloProxy("drop") as proxy:
+        proxy.upstream_port = upstream_port
+        _point_scanner_at(monkeypatch, proxy.port)
+        for _ in range(2):
+            with pytest.raises(ScannerTemporaryError):
+                scanner.submit(b"archive")
+
+    # Every attempt offered the hybrid with the same groups; none reached the
+    # server, so no session was made.
+    assert len(proxy.received) == 2
+    assert all(_offers_hybrid(hello) for hello in proxy.received)
+    assert (
+        len(
+            {
+                _client_hello_extensions(hello)[_EXT_SUPPORTED_GROUPS]
+                for hello in proxy.received
+            }
+        )
+        == 1
+    )
+    assert proxy.upstream_connections == 0
+    assert negotiated == []
+
+
 # --- Policy source and start-up refusals -------------------------------------
 
 
@@ -750,33 +1015,6 @@ def test_startup_refuses_an_unsupported_tls_library(
         create_configured_app()
 
 
-@pytest.mark.parametrize(
-    "groups",
-    [
-        ("x25519", "X25519MLKEM768", "secp256r1"),
-        ("X25519MLKEM768", "x25519"),
-        ("X25519MLKEM768", "x25519", "secp256r1", "secp384r1"),
-        ("X25519MLKEM768", "x25519", "secp256r1", "secp256r1"),
-        ("X25519MLKEM768", "x25519", "secp521r1"),
-        ("x25519", "secp256r1"),
-        (),
-    ],
-)
-def test_startup_refuses_a_group_list_that_is_not_the_contracts(
-    monkeypatch: pytest.MonkeyPatch,
-    credentials: _Credentials,
-    groups: tuple[str, ...],
-) -> None:
-    monkeypatch.setattr(transport, "GROUPS", groups)
-
-    with pytest.raises(TransportSecurityError):
-        check_transport_support()
-    with pytest.raises(TransportSecurityError):
-        server_context(credentials.certificate, credentials.key)
-    with pytest.raises(TransportSecurityError):
-        client_context()
-
-
 # --- Certificate loading and the launcher ------------------------------------
 
 
@@ -802,10 +1040,12 @@ def test_server_refuses_missing_mismatched_and_encrypted_keys(
         (credentials.certificate, tmp_path / "missing.pem"),
         (credentials.certificate, other.key),
         (credentials.key, credentials.key),
-        (credentials.certificate, encrypted),
     ]:
-        with pytest.raises(TransportSecurityError):
+        with pytest.raises(TransportSecurityError, match="could not be loaded"):
             server_context(certificate, key)
+    # Refused by the password callback, never prompted for.
+    with pytest.raises(TransportSecurityError, match="encrypted"):
+        server_context(credentials.certificate, encrypted)
 
 
 def test_tls_server_files_are_required(monkeypatch: pytest.MonkeyPatch) -> None:

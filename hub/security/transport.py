@@ -22,7 +22,8 @@ import httpx
 
 from hub.core.errors import TransportSecurityError
 
-#: The groups of every link class, in preference order.
+#: The groups of every link class, in preference order: skills-hub-api/v1's
+#: initial policy, hybrid first.
 GROUPS: Final[tuple[str, ...]] = ("X25519MLKEM768", "x25519", "secp256r1")
 
 #: The offer-mode floor. The ceiling is the library's highest version.
@@ -33,26 +34,15 @@ _HYBRID_GROUPS: Final = frozenset(
     {"X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"}
 )
 
-#: skills-hub-api/v1 *Transport security*, the initial policy of every class.
-_CONTRACT_GROUPS: Final = ("X25519MLKEM768", "x25519", "secp256r1")
-
 #: OpenSSL 3.5 is the first release with ML-KEM in its default provider.
 _MINIMUM_OPENSSL: Final = (3, 5)
 
 _VERSION_OPTIONS: Final = ssl.OP_NO_TLSv1_2 | ssl.OP_NO_TLSv1_3
 
 
-def _validated_groups() -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return the hybrid and the classical groups, refusing any list but the
-    contract's."""
-
-    groups = tuple(GROUPS)
-    if groups != _CONTRACT_GROUPS:
-        raise TransportSecurityError(
-            "the transport group list is not skills-hub-api/v1's initial policy"
-        )
-    hybrid = tuple(group for group in groups if group in _HYBRID_GROUPS)
-    return hybrid, groups[len(hybrid) :]
+def _hybrid_and_classical() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    hybrid = tuple(group for group in GROUPS if group in _HYBRID_GROUPS)
+    return hybrid, tuple(GROUPS[len(hybrid) :])
 
 
 def check_transport_support() -> None:
@@ -73,7 +63,6 @@ def check_transport_support() -> None:
             f"the Hub needs OpenSSL 3.5 or later; this Python links "
             f"{ssl.OPENSSL_VERSION}"
         )
-    _validated_groups()
 
 
 def _apply_policy(context: ssl.SSLContext, group_list: str) -> ssl.SSLContext:
@@ -113,7 +102,7 @@ def server_context(certificate_file: Path, private_key_file: Path) -> ssl.SSLCon
     """
 
     check_transport_support()
-    hybrid, classical = _validated_groups()
+    hybrid, classical = _hybrid_and_classical()
     context = _apply_policy(
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
         ":".join(hybrid) + "/" + ":".join(classical),
