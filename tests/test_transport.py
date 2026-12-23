@@ -1118,13 +1118,15 @@ def test_launcher_serves_health_over_the_policy(
         assert (version, group) == ("TLSv1.3", "X25519MLKEM768")
         assert response.startswith(b"HTTP/1.1 200 ")
         # A header block still incomplete past MAX_HEADER_BYTES is refused,
-        # and so is one too large to arrive in one read.
+        # and so is one too large to arrive in one read. Each pauses once its
+        # first part is past the bound, so the 400 is read before the server
+        # closes on the rest.
         padding = b"".join(
             b"X-Pad-%d: %s\r\n" % (index, b"a" * 100) for index in range(6_000)
         )
         for extra, pause_after in (
             (padding[:20_000], serve.MAX_HEADER_BYTES + 1024),
-            (padding, 0),
+            (padding, 300 * 1024),
         ):
             _, _, response = get_health(
                 _peer_client(credentials, "X25519MLKEM768"), extra, pause_after

@@ -1281,6 +1281,25 @@ def test_a_read_holds_its_slot_until_its_body_is_sent(fixture: Any) -> None:
             app(_read_scope(b"/api/skills", ("192.0.2.1", 1)), _no_body, failing_send)
         )
     assert limiter.enter()
+    limiter.leave()
+
+    # The download, whose body is the largest a read sends.
+    client = TestClient(app, client=("192.0.2.2", 1))
+    _publish(client, fixture, "energy", "1.0.0")
+    download = _read_scope(b"/api/skills/energy/download", ("192.0.2.1", 1))
+    download["query_string"] = b"version=1.0.0"
+    held_while_sending.clear()
+    statuses: list[int] = []
+
+    async def download_send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+        await send(message)
+
+    asyncio.run(app(download, _no_body, download_send))
+    assert statuses == [200]
+    assert held_while_sending == [True]
+    assert limiter.enter()
 
 
 def test_public_reads_answer_503_past_the_concurrent_bound(fixture: Any) -> None:
