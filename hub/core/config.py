@@ -151,3 +151,26 @@ def load_from_env() -> HubConfig:
         scan_max_backoff_seconds=scan_max_backoff_seconds,
         scan_jitter_seconds=scan_jitter_seconds,
     )
+
+
+@dataclass(frozen=True)
+class TlsServerFiles:
+    """The PEM certificate chain and private key the Hub's TLS server presents.
+
+    Only the files are configurable. The groups, mode and protocol versions
+    come from ``hub.security.transport`` and no setting changes them.
+    """
+
+    certificate_file: Path
+    private_key_file: Path
+
+
+def load_tls_server_files_from_env() -> TlsServerFiles:
+    certificate_file = environ.get("HUB_TLS_CERT_FILE", "").strip()
+    private_key_file = environ.get("HUB_TLS_KEY_FILE", "").strip()
+    if not certificate_file or not private_key_file:
+        raise ConfigError("HUB_TLS_CERT_FILE and HUB_TLS_KEY_FILE must both be set")
+    return TlsServerFiles(
+        certificate_file=Path(certificate_file),
+        private_key_file=Path(private_key_file),
+    )

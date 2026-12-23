@@ -60,3 +60,7 @@ class PublishConflictError(PublishError):
 
 class PublishAuthorMismatchError(PublishError):
     """Raised when the manifest author is not the authenticated author."""
+
+
+class TransportSecurityError(HubError):
+    """Raised when the Hub cannot enforce its TLS policy."""

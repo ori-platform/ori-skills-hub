@@ -16,6 +16,8 @@ from urllib.parse import quote
 
 import httpx
 
+from hub.security.transport import client_context
+
 _VIRUSTOTAL_API_URL: Final = "https://www.virustotal.com/api/v3"
 _UPLOAD_URL: Final = f"{_VIRUSTOTAL_API_URL}/files"
 _MAX_DIRECT_UPLOAD_BYTES: Final = 32 * 1024 * 1024
@@ -109,6 +111,7 @@ class VirusTotalScanner:
                 "initial_backoff_seconds must not exceed max_backoff_seconds"
             )
         self._transport = transport
+        self._ssl_context = client_context()
 
     def scan(self, payload: bytes) -> ScanResult:
         """Return a safe scanner verdict without propagating transport failures."""
@@ -122,14 +125,7 @@ class VirusTotalScanner:
 
         deadline = _monotonic() + self._max_wait_seconds
         try:
-            with httpx.Client(
-                headers={
-                    "accept": "application/json",
-                    "x-apikey": self._api_key,
-                },
-                follow_redirects=False,
-                transport=self._transport,
-            ) as client:
+            with self._client() as client:
                 response = client.post(
                     _UPLOAD_URL,
                     files={
@@ -233,6 +229,10 @@ class VirusTotalScanner:
         return httpx.Client(
             headers={"accept": "application/json", "x-apikey": self._api_key},
             follow_redirects=False,
+            verify=self._ssl_context,
+            # No proxy or .netrc from the environment: an https:// proxy
+            # would be a TLS connection outside the transport policy.
+            trust_env=False,
             transport=self._transport,
         )
 

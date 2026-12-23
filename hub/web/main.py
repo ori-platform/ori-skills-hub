@@ -29,6 +29,7 @@ from hub.security.hub_keys import (
     load_hub_signing_keys_from_env,
 )
 from hub.security.signing import ARTIFACT_SIGNATURE_SCHEMA, SIGNING_VECTOR_SHA256
+from hub.security.transport import check_transport_support
 from hub.storage.objects import ContentAddressedStorage
 from hub.web.admin import create_admin_router
 from hub.web.authors import create_author_router
@@ -148,6 +149,7 @@ def create_app(
 def create_configured_app() -> Any:
     """Build the deployable app from explicit environment configuration."""
 
+    check_transport_support()
     config = load_from_env()
     database = Database(config.database_url)
     identity_service = AuthorIdentityService(
