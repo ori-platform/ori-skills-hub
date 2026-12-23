@@ -247,7 +247,7 @@ def test_scan_jobs_triggers_and_indexes_survive_the_rebuild(
         name for kind, name, _sql in before if kind == "index"
     }
 
-    command.upgrade(config, "head")
+    command.upgrade(config, _REVISION)
 
     assert _revision(database_path) == _REVISION
     assert _scan_jobs_schema(database_path) == before
