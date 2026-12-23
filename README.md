@@ -46,6 +46,23 @@ and signing contract compatibility. Signing compatibility includes the artifact
 metadata schema and pinned signing-vector SHA-256; it never reports a runtime
 release number, secrets, or raw deployment configuration.
 
+## Transport Security
+
+The Hub's TLS links follow
+[`skills-hub-api/v1`](https://github.com/ori-platform/ori-specs/blob/main/skills-hub-api/v1.md)
+*Transport security*, which adopts
+[`transport-security/v1`](https://github.com/ori-platform/ori-specs/blob/main/transport-security/v1.md).
+`hub.download` and `hub.upload` have the Hub as server; `hub.scan` has the Hub
+as client of the malware scanner, where only the Hub's offer is covered. Each
+is at generation 1 in `offer` mode: the groups `X25519MLKEM768`, `x25519` and
+`secp256r1`, in that order, over TLS 1.2 or later. `hub.security.transport`
+builds every TLS context the Hub uses, and no setting selects a group, a mode
+or a protocol version. The Hub refuses to start on a Python without
+`SSLContext.set_groups` or with OpenSSL older than 3.5.
+
+TLS ends in the Hub process, started by `python -m hub.web.serve`. Operating
+it, including the certificate, is in [docs/deployment.md](docs/deployment.md).
+
 ## Package Layout
 
 ```text
@@ -68,14 +85,18 @@ keeps bootstrap installs reproducible while still making dependency updates
 reviewable.
 
 When changing dependencies, edit the `.in` file first, mirror that intent in
-`pyproject.toml`, regenerate the matching `.txt` file with `pip-compile`, and
-review the diff before committing. `scripts/check_dependency_alignment.py` keeps
+`pyproject.toml`, regenerate the matching `.txt` file with the `uv pip compile`
+command in its header, and review the diff before committing. That command
+resolves for CPython 3.15 on Linux and admits wheels only. `scripts/check_dependency_alignment.py` keeps
 these files from drifting.
 
 ## Development
 
+The Hub needs CPython 3.15 linked against OpenSSL 3.5 or later; see
+[Transport Security](#transport-security).
+
 ```bash
-python3 -m venv .venv
+python3.15 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
 python -m pip install --no-deps -e .
@@ -117,12 +138,19 @@ HUB_AUTHOR_REGISTRATION_ENABLED=true
 HUB_AUTHOR_TOKEN_TTL_SECONDS=2592000
 ```
 
-After applying migrations, start the environment-backed application factory:
+After applying migrations, start the environment-backed application factory
+over TLS:
 
 ```bash
 alembic upgrade head
-uvicorn hub.web.main:create_configured_app --factory
+HUB_TLS_CERT_FILE=/run/secrets/hub-tls-cert.pem \
+HUB_TLS_KEY_FILE=/run/secrets/hub-tls-key.pem \
+python -m hub.web.serve --host 0.0.0.0 --port 8443
 ```
+
+For local development only, `uvicorn hub.web.main:create_configured_app
+--factory` serves the same application over plain HTTP. It serves no TLS
+link of skills-hub-api/v1; see [Transport Security](#transport-security).
 
 The registration, key-rotation, credential-rotation, and revocation endpoints
 require the admin bearer credential plus `Idempotency-Key` and
