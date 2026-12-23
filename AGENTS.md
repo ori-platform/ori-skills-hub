@@ -94,7 +94,7 @@ integrity here directly affects device safety.
    `--require-hashes`. Do not use `pip install -r requirements-dev.txt` without
    hashes in CI.
 
-8. Community skills with Tier C or D actuation remain `pending_review` regardless
+8. Community skills with Tier C actuation remain `pending_review` regardless
    of SLSA provenance status or author reputation. Valid provenance does not imply
    safe code — this is the primary lesson of the TanStack May 2026 incident.
 
