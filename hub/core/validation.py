@@ -32,6 +32,22 @@ _MANUAL_REVIEW_TIERS: Final = frozenset({"C"})
 # skills-package/v3 *Field types*.
 _MAX_CONDITION_CHARS = 4096
 _MAX_COOLDOWN_SECONDS = 86_400
+# The members a runtime reads; it refuses any other key on a trigger or action.
+_TRIGGER_KEYS: Final = frozenset(
+    {
+        "name",
+        "condition",
+        "action_tier",
+        "cooldown_seconds",
+        "escalate_to",
+        "bypass_llm",
+        "requires_approval",
+        "reasoning_policy",
+        "approval_timeout_seconds",
+        "safe_default_action",
+    }
+)
+_ACTION_KEYS: Final = frozenset({"name", "tier"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +221,9 @@ def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
         if name in seen_names:
             raise _invalid(f"duplicate trigger name {name!r}")
         seen_names.add(name)
+        unknown = sorted(set(trigger) - _TRIGGER_KEYS)
+        if unknown:
+            raise _invalid(f"triggers[{name}] has unknown key(s): {', '.join(unknown)}")
 
         tier = _require_action_tier(
             trigger.get("action_tier"),
@@ -215,6 +234,8 @@ def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
             f"triggers[{name}].condition",
             non_empty=False,
         )
+        if condition and not condition.strip():
+            raise _invalid(f"triggers[{name}].condition is blank")
         if len(condition) > _MAX_CONDITION_CHARS:
             raise _invalid(
                 f"triggers[{name}].condition must be at most "
@@ -337,6 +358,11 @@ def _parse_actions(
             raise _invalid(
                 f"actions.available[{name}].requires_approval is refused: "
                 "requires_approval is a trigger field"
+            )
+        unknown = sorted(set(action) - _ACTION_KEYS)
+        if unknown:
+            raise _invalid(
+                f"actions.available[{name}] has unknown key(s): {', '.join(unknown)}"
             )
         action_tiers[name] = _require_action_tier(
             action.get("tier"),

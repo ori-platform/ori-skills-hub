@@ -536,3 +536,47 @@ actions:
     validate_skill_metadata(document.mapping)
 
     assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "key", ["description", "Condition", "requires_aproval", "protocol"]
+)
+def test_a_trigger_with_an_unknown_key_is_refused(key: str) -> None:
+    skill = _valid_skill()
+    trigger = _triggers(skill)[0]
+    trigger[key] = "x"
+
+    with pytest.raises(SkillValidationError) as refused:
+        validate_skill_metadata(skill)
+    assert f"triggers[{trigger['name']}] has unknown key(s): {key}" in str(
+        refused.value
+    )
+
+
+@pytest.mark.parametrize("key", ["description", "Tier", "condition"])
+def test_an_action_with_an_unknown_key_is_refused(key: str) -> None:
+    skill = _valid_skill()
+    action = _available(skill)[0]
+    action[key] = "x"
+
+    with pytest.raises(SkillValidationError) as refused:
+        validate_skill_metadata(skill)
+    assert f"actions.available[{action['name']}] has unknown key(s): {key}" in str(
+        refused.value
+    )
+
+
+@pytest.mark.parametrize("condition", [" ", "\t\n", "  \r ", "\u3000", "\xa0"])
+def test_a_blank_condition_is_refused(condition: str) -> None:
+    skill = _valid_skill()
+    trigger = _triggers(skill)[0]
+    trigger["condition"] = condition
+
+    with pytest.raises(SkillValidationError, match=r"\.condition is blank"):
+        validate_skill_metadata(skill)
+
+
+def test_an_empty_condition_is_admitted() -> None:
+    skill = _valid_skill()
+    _triggers(skill)[0]["condition"] = ""
+    validate_skill_metadata(skill)
