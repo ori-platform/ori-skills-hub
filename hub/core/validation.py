@@ -54,7 +54,7 @@ _ACTION_KEYS: Final = frozenset({"name", "tier"})
 # action records and operator messages.
 _SKILL_NAME_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _MAX_NAME_CHARS: Final = 64
-_MAX_AUTHOR_CHARS: Final = 128
+MAX_AUTHOR_CHARS: Final = 128
 _MAX_VERSION_CHARS: Final = 32
 _UNSAFE_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
 
@@ -160,16 +160,23 @@ def _require_at_most(count: int, limit: int, what: str) -> None:
         raise _invalid(f"{what} is {count}, above the limit of {limit}")
 
 
-def _require_identity(value: object, field: str, max_chars: int) -> str:
-    text = _require_string(value, field, identifier=True)
+def identity_defect(text: str, max_chars: int) -> str | None:
+    """Why *text* cannot be an identity field, or None when it can."""
     if len(text) > max_chars:
-        raise _invalid(f"{field} must be at most {max_chars} characters")
+        return f"must be at most {max_chars} characters"
     for character in text:
         if unicodedata.category(character) in _UNSAFE_CATEGORIES:
-            raise _invalid(
-                f"{field} contains U+{ord(character):04X}, which identity fields "
-                "may not carry"
+            return (
+                f"contains U+{ord(character):04X}, which identity fields may not carry"
             )
+    return None
+
+
+def _require_identity(value: object, field: str, max_chars: int) -> str:
+    text = _require_string(value, field, identifier=True)
+    defect = identity_defect(text, max_chars)
+    if defect is not None:
+        raise _invalid(f"{field} {defect}")
     return text
 
 
@@ -535,7 +542,7 @@ def validate_skill_metadata(skill_yaml: object) -> SkillValidationResult:
             "dot, underscore and hyphen"
         )
     version = _require_identity(root.get("version"), "version", _MAX_VERSION_CHARS)
-    author = _require_identity(root.get("author"), "author", _MAX_AUTHOR_CHARS)
+    author = _require_identity(root.get("author"), "author", MAX_AUTHOR_CHARS)
 
     if "signature" in root:
         _require_string(root["signature"], "signature", identifier=True)
@@ -582,6 +589,8 @@ def validate_skill_metadata_shape(skill_yaml: Mapping[str, object]) -> None:
 
 __all__ = [
     "ActionTier",
+    "identity_defect",
+    "MAX_AUTHOR_CHARS",
     "MAX_HISTORY_PLACEHOLDERS",
     "SkillValidationResult",
     "VALID_ACTION_TIERS",

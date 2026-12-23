@@ -1724,3 +1724,35 @@ def test_author_token_cannot_authorize_admin_and_dependency_returns_context(
             await database.dispose()
 
     _run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("handle", "admitted"),
+    [
+        ("a" * 128, True),
+        ("a" * 129, False),
+        ("Ori Nexus Systems", True),
+        ("José Ñúñez", True),
+        ("a\x85b", False),
+        ("a\u202eb", False),
+        ("a\u200bb", False),
+        ("a\u2028b", False),
+        ("a\u2029b", False),
+    ],
+)
+def test_registration_admits_only_handles_a_manifest_author_can_carry(
+    tmp_path: Path, handle: str, admitted: bool
+) -> None:
+    async def scenario() -> None:
+        database, _repository, service, _clock = await _setup(tmp_path)
+        try:
+            if admitted:
+                registration = await _register(service, display_handle=handle)
+                assert registration.author.display_handle == handle
+                return
+            with pytest.raises(InvalidAuthorIdentityError, match="display_handle"):
+                await _register(service, display_handle=handle)
+        finally:
+            await database.dispose()
+
+    _run(scenario())
