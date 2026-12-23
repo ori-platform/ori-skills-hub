@@ -192,7 +192,7 @@ def test_alembic_upgrade_is_repeatable(
                 "SELECT name FROM sqlite_master WHERE type = 'trigger'"
             )
         }
-    assert revision == ("e3b7c1d95a20",)
+    assert revision == ("e638d9e7e5a4",)
     assert "skill_transition_audit" in tables
     assert triggers == {
         "artifacts_reject_delete",
