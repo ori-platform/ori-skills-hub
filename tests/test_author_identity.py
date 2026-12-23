@@ -41,6 +41,7 @@ from hub.security.author_identity import (
     AuthorRegistration,
     InvalidAuthorIdentityError,
 )
+from hub.security.ed25519_keys import admit_public_key, key_identity
 from hub.web.authors import author_authentication_dependency
 from hub.web.main import create_app, create_configured_app
 
@@ -55,6 +56,16 @@ def _public_key_b64(seed: bytes) -> str:
 _KEY_ONE = _public_key_b64(bytes(range(32)))
 _KEY_TWO = _public_key_b64(bytes(reversed(range(32))))
 _KEY_THREE = _public_key_b64(bytes(value ^ 0xAA for value in range(32)))
+_SEED_ONE = bytes(range(32))
+
+
+def _negated(public_key_b64: str) -> str:
+    """The key's negation: its encoding with bit 255, the sign of x, flipped."""
+
+    raw = base64.b64decode(public_key_b64)
+    return base64.b64encode(raw[:31] + bytes([raw[31] ^ 0x80])).decode("ascii")
+
+
 _ADMIN_KEY = "a" * 48
 _ADMIN_ACTOR = "admin:bootstrap"
 
@@ -503,6 +514,183 @@ def test_author_revocation_invalidates_token_key_and_future_mutations(
             assert keys[-1].status == "revoked"
             assert credentials[-1].status == "revoked"
             assert history[-1].event_type == "author_revoked"
+        finally:
+            await database.dispose()
+
+    _run(scenario())
+
+
+def test_fingerprint_is_over_the_key_identity(tmp_path: Path) -> None:
+    raw = base64.b64decode(_KEY_ONE)
+    assert raw[31] & 0x80
+    assert key_identity(raw) == key_identity(base64.b64decode(_negated(_KEY_ONE)))
+    assert key_identity(raw) == raw[:31] + bytes([raw[31] & 0x7F])
+
+    async def scenario() -> None:
+        database, repository, service, _clock = await _setup(tmp_path)
+        try:
+            registration = await _register(service)
+            keys = await repository.get_key_history(
+                author_id=registration.author.author_id
+            )
+            history = await repository.get_identity_history(
+                author_id=registration.author.author_id
+            )
+            expected = f"sha256:{hashlib.sha256(key_identity(raw)).hexdigest()}"
+            assert [key.fingerprint for key in keys] == [expected]
+            assert history[0].new_key_fingerprint == expected
+            assert expected != f"sha256:{hashlib.sha256(raw).hexdigest()}"
+        finally:
+            await database.dispose()
+
+    _run(scenario())
+
+
+def test_registration_refuses_a_negated_duplicate_key(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        database, repository, service, _clock = await _setup(tmp_path)
+        try:
+            first = await _register(service)
+            for key, label in ((_negated(_KEY_ONE), "negated"), (_KEY_ONE, "same")):
+                with pytest.raises(PersistenceConflictError):
+                    await _register(
+                        service,
+                        external_subject=f"github:{label}",
+                        display_handle=f"{label}-author",
+                        public_key_b64=key,
+                        idempotency_key=f"duplicate-key:{label}",
+                    )
+
+            # The negation stays refused after its holder's author is revoked.
+            await service.revoke(
+                author_id=first.author.author_id,
+                authenticated_actor_id=_ADMIN_ACTOR,
+                reason="revoke before negated re-registration",
+                correlation_id="revoke:negated",
+                idempotency_key="revoke:negated",
+            )
+            with pytest.raises(PersistenceConflictError):
+                await _register(
+                    service,
+                    external_subject="github:after-revoke",
+                    display_handle="after-revoke",
+                    public_key_b64=_negated(_KEY_ONE),
+                    idempotency_key="duplicate-key:after-revoke",
+                )
+
+            async with database.transaction() as session:
+                author_count = await session.scalar(
+                    select(func.count()).select_from(AuthorModel)
+                )
+                key_count = await session.scalar(
+                    select(func.count()).select_from(AuthorKeyModel)
+                )
+            assert (author_count, key_count) == (1, 1)
+        finally:
+            await database.dispose()
+
+    _run(scenario())
+
+
+def test_rotation_refuses_a_negated_earlier_key(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        database, repository, service, _clock = await _setup(tmp_path)
+        try:
+            registration = await _register(service)
+            author_id = registration.author.author_id
+            other = await _register(
+                service,
+                external_subject="github:other",
+                display_handle="other-author",
+                public_key_b64=_KEY_THREE,
+                idempotency_key="register:other",
+            )
+
+            # The negation of the active key is the active key.
+            with pytest.raises(InvalidStateTransitionError):
+                await service.rotate_key(
+                    author_id=author_id,
+                    public_key_b64=_negated(_KEY_ONE),
+                    expected_identity_revision=registration.author.identity_revision,
+                    authenticated_actor_id=_ADMIN_ACTOR,
+                    reason="rotate to the negated active key",
+                    correlation_id="rotate-key:negated-active",
+                    idempotency_key="rotate-key:negated-active",
+                )
+
+            rotated = await service.rotate_key(
+                author_id=author_id,
+                public_key_b64=_KEY_TWO,
+                expected_identity_revision=registration.author.identity_revision,
+                authenticated_actor_id=_ADMIN_ACTOR,
+                reason="rotate to a fresh key",
+                correlation_id="rotate-key:fresh",
+                idempotency_key="rotate-key:fresh",
+            )
+            refused = (
+                (_negated(_KEY_ONE), "negated-revoked"),
+                (_negated(_KEY_THREE), "negated-other-author"),
+                (_KEY_THREE, "other-author"),
+            )
+            for key, label in refused:
+                with pytest.raises(PersistenceConflictError):
+                    await service.rotate_key(
+                        author_id=author_id,
+                        public_key_b64=key,
+                        expected_identity_revision=rotated.identity_revision,
+                        authenticated_actor_id=_ADMIN_ACTOR,
+                        reason=f"attempt {label} key reuse",
+                        correlation_id=f"rotate-key:{label}",
+                        idempotency_key=f"rotate-key:{label}",
+                    )
+
+            keys = await repository.get_key_history(author_id=author_id)
+            history = await repository.get_identity_history(author_id=author_id)
+            assert sorted(key.public_key_b64 for key in keys) == sorted(
+                [_KEY_ONE, _KEY_TWO]
+            )
+            assert [entry.event_type for entry in history] == [
+                "registered",
+                "key_rotated",
+            ]
+            other_keys = await repository.get_key_history(
+                author_id=other.author.author_id
+            )
+            assert [key.public_key_b64 for key in other_keys] == [_KEY_THREE]
+        finally:
+            await database.dispose()
+
+    _run(scenario())
+
+
+def test_honest_key_with_bit_255_set_registers_rotates_and_verifies(
+    tmp_path: Path,
+) -> None:
+    message = b"signed under the key as stored"
+    signature = Ed25519PrivateKey.from_private_bytes(_SEED_ONE).sign(message)
+    assert base64.b64decode(_KEY_ONE)[31] & 0x80
+
+    async def scenario() -> None:
+        database, _repository, service, _clock = await _setup(tmp_path)
+        try:
+            registration = await _register(service, public_key_b64=_KEY_TWO)
+            rotated = await service.rotate_key(
+                author_id=registration.author.author_id,
+                public_key_b64=_KEY_ONE,
+                expected_identity_revision=registration.author.identity_revision,
+                authenticated_actor_id=_ADMIN_ACTOR,
+                reason="rotate to a key with bit 255 set",
+                correlation_id="rotate-key:bit-255",
+                idempotency_key="rotate-key:bit-255",
+            )
+            authenticated = await service.authenticate(
+                registration.credential.bearer_token
+            )
+            assert rotated.public_key_b64 == _KEY_ONE
+            assert authenticated.public_key_b64 == _KEY_ONE
+            admit_public_key(base64.b64decode(authenticated.public_key_b64)).verify(
+                signature, message
+            )
         finally:
             await database.dispose()
 
@@ -1064,6 +1252,49 @@ def test_direct_sql_identity_audit_applies_complete_key_rotation(
                 "registered",
                 "key_rotated",
             ]
+        finally:
+            await database.dispose()
+
+    _run(scenario())
+
+
+def test_direct_sql_cannot_store_a_negated_key_under_its_fingerprint(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        database, repository, service, _clock = await _setup(tmp_path)
+        try:
+            registration = await _register(service)
+            author_id = registration.author.author_id
+            other = await _register(
+                service,
+                external_subject="github:other",
+                display_handle="other-author",
+                public_key_b64=_KEY_TWO,
+                idempotency_key="register:other",
+            )
+            negated = _negated(_KEY_ONE)
+            fingerprint = (
+                "sha256:"
+                + hashlib.sha256(key_identity(base64.b64decode(negated))).hexdigest()
+            )
+            for owner, record_id in (
+                (author_id, "d" * 32),
+                (other.author.author_id, "e" * 32),
+            ):
+                with pytest.raises(IntegrityError):
+                    async with database.transaction() as session:
+                        await session.execute(
+                            insert(AuthorKeyModel).values(
+                                id=record_id,
+                                author_id=owner,
+                                public_key_b64=negated,
+                                fingerprint=fingerprint,
+                                status="pending",
+                            )
+                        )
+            keys = await repository.get_key_history(author_id=author_id)
+            assert [key.public_key_b64 for key in keys] == [_KEY_ONE]
         finally:
             await database.dispose()
 

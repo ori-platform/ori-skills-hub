@@ -669,7 +669,7 @@ _SQLITE_SCHEMA_GUARDS = (
                    AND prior_key.status = 'active'
                    AND new_key.fingerprint = NEW.new_key_fingerprint
                    AND new_key.status = 'pending'
-                   AND new_key.public_key_b64 <> prior_key.public_key_b64
+                   AND new_key.fingerprint <> prior_key.fingerprint
              )
          )
          OR (

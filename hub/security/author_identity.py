@@ -18,7 +18,7 @@ from hub.core.errors import HubError, SignatureVerificationError
 from hub.db._identity_repository import AuthorIdentityRepository
 from hub.db._models import AuthorModel
 from hub.db.session import Database
-from hub.security.ed25519_keys import admit_public_key
+from hub.security.ed25519_keys import admit_public_key, key_identity
 from hub.security.signing import decode_public_key
 
 AUTHOR_BEARER_KIND: Final = "author_bearer_v1"
@@ -124,7 +124,10 @@ def _key_identity(public_key_b64: str) -> tuple[str, str]:
         raise InvalidAuthorIdentityError(
             "public_key_b64 is not a valid Ed25519 key"
         ) from exc
-    return clean_key, f"sha256:{hashlib.sha256(public_key_bytes).hexdigest()}"
+    # The fingerprint is over the key's identity, so a key and its negation
+    # share one: the unique fingerprint refuses either as a duplicate or reuse.
+    identity = key_identity(public_key_bytes)
+    return clean_key, f"sha256:{hashlib.sha256(identity).hexdigest()}"
 
 
 def _as_utc(value: datetime) -> datetime:
