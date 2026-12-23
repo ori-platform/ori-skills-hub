@@ -377,10 +377,12 @@ top-level `signature` to remain semantically unchanged.
 Decoded manifests are validated by `hub.core.validation` without importing
 runtime or SDK internals. The validator enforces the current skill-package v1
 field shapes, trigger and action tiers, names, references, duplicate defenses,
-history-placeholder limit, and Tier B/C/D execution invariants. Tier D is
-rule-only even across action capability references, physical Tier B actions
-require approval or post-action policy, and Tier C safe defaults must use the
-built-in dashboard log or resolve to declared Tier A actions.
+history-placeholder limit, and Tier B/C execution invariants. No package may
+declare Tier D, on a trigger or an action, and `bypass_llm` must be false.
+Physical Tier B actions require approval or post-action policy, never both;
+`requires_approval` is a trigger field, refused on an action entry. Tier C safe
+defaults must use the built-in dashboard log or resolve to declared Tier A
+actions.
 
 Review classification consumes the same validated result. Malformed metadata is
 rejected instead of being classified for automatic listing, and any valid
@@ -457,5 +459,5 @@ author credentials, API keys, and private signing material are not exposed.
 
 ## Security Gate
 
-Any skill declaring Tier C or Tier D action authority must enter
+Any skill declaring Tier C action authority must enter
 `pending_review` and must not be publicly listed until admin approval.

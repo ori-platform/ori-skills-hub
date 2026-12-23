@@ -45,7 +45,7 @@ def test_declares_tier_cd_from_unused_action_capability() -> None:
     assert isinstance(actions, dict)
     available = actions["available"]
     assert isinstance(available, list)
-    available.append({"name": "emergency_shutdown", "tier": "D"})
+    available.append({"name": "emergency_shutdown", "tier": "C"})
     assert declares_tier_cd(skill) is True
     decision = publish_decision(skill)
     assert decision.status is SkillStatus.PENDING_REVIEW

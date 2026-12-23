@@ -18,15 +18,15 @@ from typing import Final, Literal, cast
 
 from hub.core.errors import SkillValidationError
 
-ActionTier = Literal["A", "B", "C", "D"]
+ActionTier = Literal["A", "B", "C"]
 
-VALID_ACTION_TIERS: Final = frozenset({"A", "B", "C", "D"})
+VALID_ACTION_TIERS: Final = frozenset({"A", "B", "C"})
 VALID_ESCALATION_TIERS: Final = frozenset({"rule", "local_slm", "gateway"})
 MAX_HISTORY_PLACEHOLDERS: Final = 16
 
 _TRIGGER_NAME_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _HISTORY_PLACEHOLDER_RE: Final = re.compile(r"\{history\.[^{}]+\}")
-_MANUAL_REVIEW_TIERS: Final = frozenset({"C", "D"})
+_MANUAL_REVIEW_TIERS: Final = frozenset({"C"})
 
 
 # skills-package/v3 *Field types*.
@@ -168,8 +168,10 @@ def _require_trigger_name(value: object, field: str) -> str:
 
 def _require_action_tier(value: object, field: str) -> ActionTier:
     tier = _require_string(value, field, identifier=True)
+    if tier == "D":
+        raise _invalid(f"{field} is D: no package may declare Tier D")
     if tier not in VALID_ACTION_TIERS:
-        raise _invalid(f"{field} must be one of A, B, C, or D")
+        raise _invalid(f"{field} must be one of A, B, or C")
     return cast(ActionTier, tier)
 
 
@@ -228,9 +230,8 @@ def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
                 f"{_MAX_COOLDOWN_SECONDS}"
             )
 
-        escalation_default = "rule" if tier == "D" else "local_slm"
         escalation = _require_string(
-            trigger.get("escalate_to", escalation_default),
+            trigger.get("escalate_to", "local_slm"),
             f"triggers[{name}].escalate_to",
             identifier=True,
         )
@@ -238,15 +239,13 @@ def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
             raise _invalid(
                 f"triggers[{name}].escalate_to must be rule, local_slm, or gateway"
             )
-        if tier == "D" and escalation != "rule":
-            raise _invalid(f"Tier D trigger {name!r} must use escalate_to='rule'")
 
         bypass_llm = _require_bool(
             trigger.get("bypass_llm", False),
             f"triggers[{name}].bypass_llm",
         )
-        if bypass_llm and tier != "D":
-            raise _invalid(f"trigger {name!r} sets bypass_llm=true outside Tier D")
+        if bypass_llm:
+            raise _invalid(f"triggers[{name}].bypass_llm must be false")
 
         reasoning_policy: str | None = None
         if "reasoning_policy" in trigger:
@@ -275,6 +274,11 @@ def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
             trigger.get("requires_approval", False),
             f"triggers[{name}].requires_approval",
         )
+        if requires_approval and reasoning_policy == "post_action":
+            raise _invalid(
+                f"trigger {name!r} declares both requires_approval=true and "
+                "reasoning_policy=post_action; declare one"
+            )
         approval_timeout = _require_int(
             trigger.get("approval_timeout_seconds", 300),
             f"triggers[{name}].approval_timeout_seconds",
@@ -329,6 +333,11 @@ def _parse_actions(
         )
         if name in action_tiers:
             raise _invalid(f"duplicate action name {name!r}")
+        if "requires_approval" in action:
+            raise _invalid(
+                f"actions.available[{name}].requires_approval is refused: "
+                "requires_approval is a trigger field"
+            )
         action_tiers[name] = _require_action_tier(
             action.get("tier"),
             f"actions.available[{name}].tier",
@@ -367,11 +376,6 @@ def _parse_actions(
             seen_default_actions.add(action_name)
             if action_name not in action_tiers:
                 raise _invalid(f"{field} references undeclared action {action_name!r}")
-            if action_tiers[action_name] == "D" and trigger.action_tier != "D":
-                raise _invalid(
-                    f"{field} references Tier D action {action_name!r} from "
-                    f"non-Tier-D trigger authority"
-                )
             default_action_names.append(action_name)
 
         if (
@@ -393,7 +397,7 @@ def _parse_actions(
         has_physical_tier_b_action = any(
             action_tiers[action_name] == "B" for action_name in default_action_names
         )
-        if not has_physical_tier_b_action or trigger.action_tier in {"C", "D"}:
+        if not has_physical_tier_b_action or trigger.action_tier == "C":
             continue
         if not trigger.requires_approval and trigger.reasoning_policy != "post_action":
             raise _invalid(
