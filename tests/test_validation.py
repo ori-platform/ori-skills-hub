@@ -580,3 +580,14 @@ def test_an_empty_condition_is_admitted() -> None:
     skill = _valid_skill()
     _triggers(skill)[0]["condition"] = ""
     validate_skill_metadata(skill)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_requires_approval_on_an_action_is_refused_as_a_trigger_field(
+    value: bool,
+) -> None:
+    skill = _valid_skill()
+    _available(skill)[0]["requires_approval"] = value
+
+    with pytest.raises(SkillValidationError, match="is a trigger field"):
+        validate_skill_metadata(skill)
