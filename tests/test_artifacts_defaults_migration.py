@@ -122,6 +122,19 @@ def test_the_migration_drops_the_placeholder_defaults_and_keeps_rows(
             connection.execute("UPDATE artifacts SET byte_size = 1")
         with pytest.raises(sqlite3.IntegrityError, match="artifacts are immutable"):
             connection.execute("DELETE FROM artifacts")
+        (row,) = connection.execute("SELECT * FROM artifacts", ()).fetchall()
+        names = [
+            d[0] for d in connection.execute("SELECT * FROM artifacts").description
+        ]
+        for omitted in _DROPPED:
+            columns = [name for name in names if name != omitted]
+            values = {**dict(zip(names, row, strict=True)), "id": f"x-{omitted}"}
+            with pytest.raises(sqlite3.IntegrityError, match=f"NOT NULL.*{omitted}"):
+                connection.execute(
+                    f"INSERT INTO artifacts ({', '.join(columns)})"
+                    f" VALUES ({', '.join('?' for _ in columns)})",
+                    [values[name] for name in columns],
+                )
 
     command.downgrade(config, _PRIOR_REVISION)
 

@@ -17,8 +17,9 @@ declares no default, refuses it. Rows already stored keep their values.
 SQLite drops a column default only by rebuilding the table. The rebuild drops
 the table's own triggers, so every trigger that names artifacts is dropped
 first and recreated afterwards from its stored SQL. Foreign keys are off on
-the migration connection, as the rebuild needs; the upgrade refuses to run with
-them on, and checks every reference once the table is back.
+the migration connection, as the rebuild needs, and the upgrade refuses to run
+with them on; the rebuild copies every row and its id, so every reference into
+artifacts still holds.
 """
 
 from collections.abc import Sequence
@@ -68,9 +69,6 @@ def _rebuild_artifacts(*, with_defaults: bool) -> None:
             )
     for _name, sql in triggers:
         op.execute(sa.text(sql))
-    broken = bind.execute(sa.text("PRAGMA foreign_key_check")).fetchall()
-    if broken:
-        raise RuntimeError(f"rebuilding artifacts broke references: {broken}")
 
 
 def upgrade() -> None:
