@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from hub.core.read_limit import Admitted, ReadLimiter, Refused
+from hub.core.read_limit import Admitted, ReadLimiter, Refused, client_key
 
 
 class _Clock:
@@ -78,3 +78,19 @@ def test_a_refused_new_client_takes_no_place_in_the_table() -> None:
 def test_limits_must_be_positive(reads: int, window: int, clients: int) -> None:
     with pytest.raises(ValueError, match="positive"):
         ReadLimiter(reads_per_window=reads, window_seconds=window, max_clients=clients)
+
+
+@pytest.mark.parametrize(
+    ("host", "key"),
+    [
+        ("192.0.2.7", "192.0.2.7"),
+        ("::ffff:192.0.2.7", "192.0.2.7"),
+        ("2001:db8::1", "2001:db8::/64"),
+        ("2001:DB8:0:0:ffff::9", "2001:db8::/64"),
+        ("2001:db8:0:1::1", "2001:db8:0:1::/64"),
+        ("::1", "::/64"),
+        ("testclient", "testclient"),
+    ],
+)
+def test_client_key(host: str, key: str) -> None:
+    assert client_key(host) == key

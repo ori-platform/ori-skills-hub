@@ -660,6 +660,9 @@ def test_oversized_upload_is_rejected_at_ingress(tmp_path: Path) -> None:
                 signing_keys=_signing_keys(),
                 scanner=_CleanScanner(),
                 tarball_limits=TarballLimits(max_archive_bytes=2048),
+                read_limiter=ReadLimiter(
+                    reads_per_window=1, window_seconds=60, max_clients=1
+                ),
             )
         )
         client = TestClient(app)
@@ -1199,3 +1202,51 @@ def test_public_reads_answer_503_when_no_client_can_be_tracked(
     assert response.headers["Retry-After"].isdigit()
     # The tracked client keeps its own budget.
     assert first.get("/api/skills").status_code == 200
+
+
+def test_ipv6_peers_in_one_64_share_one_budget(fixture: Any) -> None:
+    app = fixture.app(
+        read_limiter=ReadLimiter(reads_per_window=1, window_seconds=60, max_clients=10)
+    )
+
+    def status_from(host: str) -> int:
+        response = TestClient(app, client=(host, 1)).get("/api/skills")
+        return int(response.status_code)
+
+    assert status_from("2001:db8::1") == 200
+    assert status_from("2001:db8::2") == 429
+    assert status_from("2001:db8:0:0:ffff::9") == 429
+    assert status_from("2001:db8:0:1::1") == 200
+    assert status_from("192.0.2.7") == 200
+    assert status_from("::ffff:192.0.2.7") == 429
+
+
+def test_a_read_without_a_peer_address_answers_503(fixture: Any) -> None:
+    app = fixture.app()
+    messages: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "https",
+        "path": "/api/skills",
+        "raw_path": b"/api/skills",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"hub.test")],
+        "client": None,
+        "server": ("hub.test", 443),
+    }
+    asyncio.run(app(scope, receive, send))
+    assert messages[0]["status"] == 503
+    assert b"".join(m.get("body", b"") for m in messages[1:]) == (
+        b'{"error":"unavailable","v":1}'
+    )

@@ -17,7 +17,12 @@ from typing import Any
 from hub import __version__
 from hub.core.config import load_from_env
 from hub.core.publish import Scanner
-from hub.core.read_limit import DEFAULT_WINDOW_SECONDS, ReadLimiter
+from hub.core.read_limit import (
+    DEFAULT_MAX_CLIENTS,
+    DEFAULT_READS_PER_WINDOW,
+    DEFAULT_WINDOW_SECONDS,
+    ReadLimiter,
+)
 from hub.core.scan_worker import ScanWorker, ScanWorkerPolicy, WorkerMetrics
 from hub.db.repository import HubRepository
 from hub.db.scans import ScanRepository
@@ -127,7 +132,12 @@ def create_app(
                 signing_keys=hub_signing_keys,
                 scanner=scanner,
                 scan_repository=scan_repository,
-                read_limiter=read_limiter,
+                read_limiter=read_limiter
+                or ReadLimiter(
+                    reads_per_window=DEFAULT_READS_PER_WINDOW,
+                    window_seconds=DEFAULT_WINDOW_SECONDS,
+                    max_clients=DEFAULT_MAX_CLIENTS,
+                ),
             )
         )
         if admin_api_key is None:

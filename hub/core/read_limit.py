@@ -5,8 +5,10 @@
 
 skills-hub-api/v1 *Bounds*: the Hub bounds per-client rate and answers
 overload with an explicit 429 or 503. A client is its peer address, which the
-Hub sees directly because it terminates TLS itself. Each client has one fixed
-window of ``window_seconds`` holding at most ``reads_per_window`` reads.
+Hub sees directly because it terminates TLS itself: an IPv4 address, or the
+/64 that holds an IPv6 address, the prefix one end site is given. Each client
+has one fixed window of ``window_seconds`` holding at most
+``reads_per_window`` reads.
 
 The table of windows holds at most ``max_clients`` entries. When it is full of
 windows that have not ended, a client without one is answered 503 rather than
@@ -18,6 +20,7 @@ so a client may make ``reads_per_window`` reads in each.
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import time
 from collections.abc import Callable
@@ -44,6 +47,22 @@ Decision = Admitted | Refused
 DEFAULT_READS_PER_WINDOW = 300
 DEFAULT_WINDOW_SECONDS = 60
 DEFAULT_MAX_CLIENTS = 10_000
+
+
+def client_key(host: str) -> str:
+    """The client a peer address counts as: an IPv4 address as it is, an
+    IPv4-mapped IPv6 address as its IPv4 address, any other IPv6 address as
+    its /64. A host that is not an address counts as itself."""
+
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.IPv6Network((address, 64), strict=False))
+    return str(address)
 
 
 @dataclass(slots=True)
