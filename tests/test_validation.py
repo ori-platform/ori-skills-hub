@@ -536,3 +536,75 @@ actions:
     validate_skill_metadata(document.mapping)
 
     assert not marker.exists()
+
+
+# Members of a sibling mapping are the keys an author most likely misplaces.
+@pytest.mark.parametrize(
+    "key", ["description", "Condition", "requires_aproval", "protocol", "tier", "type"]
+)
+def test_a_trigger_with_an_unknown_key_is_refused(key: str) -> None:
+    skill = _valid_skill()
+    trigger = _triggers(skill)[0]
+    trigger[key] = "x"
+
+    with pytest.raises(SkillValidationError) as refused:
+        validate_skill_metadata(skill)
+    assert f"triggers[{trigger['name']}] has unknown key(s): {key}" in str(
+        refused.value
+    )
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "description",
+        "Tier",
+        "condition",
+        "action_tier",
+        "cooldown_seconds",
+        "escalate_to",
+        "bypass_llm",
+        "reasoning_policy",
+        "approval_timeout_seconds",
+        "safe_default_action",
+        "type",
+        "protocol",
+    ],
+)
+def test_an_action_with_an_unknown_key_is_refused(key: str) -> None:
+    skill = _valid_skill()
+    action = _available(skill)[0]
+    action[key] = "x"
+
+    with pytest.raises(SkillValidationError) as refused:
+        validate_skill_metadata(skill)
+    assert f"actions.available[{action['name']}] has unknown key(s): {key}" in str(
+        refused.value
+    )
+
+
+@pytest.mark.parametrize("condition", [" ", "\t\n", "  \r ", "\u3000", "\xa0"])
+def test_a_blank_condition_is_refused(condition: str) -> None:
+    skill = _valid_skill()
+    trigger = _triggers(skill)[0]
+    trigger["condition"] = condition
+
+    with pytest.raises(SkillValidationError, match=r"\.condition is blank"):
+        validate_skill_metadata(skill)
+
+
+def test_an_empty_condition_is_admitted() -> None:
+    skill = _valid_skill()
+    _triggers(skill)[0]["condition"] = ""
+    validate_skill_metadata(skill)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_requires_approval_on_an_action_is_refused_as_a_trigger_field(
+    value: bool,
+) -> None:
+    skill = _valid_skill()
+    _available(skill)[0]["requires_approval"] = value
+
+    with pytest.raises(SkillValidationError, match="is a trigger field"):
+        validate_skill_metadata(skill)
