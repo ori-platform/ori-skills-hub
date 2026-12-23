@@ -289,9 +289,15 @@ process on its own. A party holding more addresses or IPv6 /64s than
 `HUB_PUBLIC_READ_MAX_CLIENTS` can hold every tracked window open, so that new
 clients are answered `503` meanwhile.
 
+These bounds cover the public reads only, not publishing or the author and
+admin routes.
+
 `python -m hub.web.serve` takes each client from its socket's peer address,
-never from a forwarded header, and refuses a request whose header block is
-over 16 KiB.
+never from a forwarded header. It answers `400` to a request whose header block
+is still incomplete past 16 KiB. A block that arrives whole in one read of the
+event loop, at most 256 KiB, is parsed whatever its size, so a header block
+holds at most 256 KiB. With up to 64 concurrent reads of a 16 MiB artifact
+each, the bodies of downloads in flight hold up to about 1 GiB per process.
 
 ## Hub Signing Keys
 

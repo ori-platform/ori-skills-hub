@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Annotated, NoReturn
 
 from fastapi import (
@@ -19,7 +20,7 @@ from fastapi import (
 from fastapi.routing import APIRoute
 from starlette.convertors import Convertor, register_url_convertor
 from starlette.routing import Match
-from starlette.types import Scope
+from starlette.types import Receive, Scope, Send
 
 from hub.core.errors import (
     PublishAuthorMismatchError,
@@ -187,6 +188,26 @@ class _LiteralPathRoute(APIRoute):
         if b"%" in scope.get("raw_path", b"%"):
             return Match.NONE, {}
         return super().matches(scope)
+
+
+class _SlotHeldResponse(Response):
+    """A response that gives its read slot back once it has been sent, or has
+    failed to send."""
+
+    def __init__(self, inner: Response, release: Callable[[], None]) -> None:
+        self._inner = inner
+        self._release = release
+        self.status_code = inner.status_code
+        self.background = inner.background
+        self.raw_headers = inner.raw_headers
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            if self.background is not None and self._inner.background is None:
+                self._inner.background = self.background
+            await self._inner(scope, receive, send)
+        finally:
+            self._release()
 
 
 def create_skill_router(
@@ -363,11 +384,15 @@ def create_skill_router(
             if not read_limiter.enter():
                 raise public_api.unavailable(retry_after_seconds=1)
             try:
-                return await answer_read(
+                response = await answer_read(
                     request.scope.get("raw_path"), request.scope["query_string"]
                 )
-            finally:
+            except BaseException:
                 read_limiter.leave()
+                raise
+            # The slot is held until the body has been sent, not only until the
+            # answer is built: a download's body is the read's largest cost.
+            return _SlotHeldResponse(response, read_limiter.leave)
         except public_api.Refusal as refusal:
             return public_api.refusal_response(refusal)
 

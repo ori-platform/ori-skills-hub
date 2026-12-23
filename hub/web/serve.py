@@ -43,9 +43,12 @@ def build_config(*, host: str, port: int) -> uvicorn.Config:
         ssl_context_factory=context_factory,
         # skills-hub-api/v1 Bounds. The Hub terminates TLS itself and has no
         # proxy, so a client is its socket's peer address, never a forwarded
-        # header. h11 holds a request's header block to MAX_HEADER_BYTES,
-        # which also bounds the header count; it is pinned so that installing
-        # another HTTP parser cannot drop the bound.
+        # header. h11 refuses a header block still incomplete past
+        # MAX_HEADER_BYTES. A block that arrives whole in one read of the
+        # event loop, at most 256 KiB, is parsed whatever its size, so the
+        # bound on header bytes, and with them the header count, is 256 KiB,
+        # and 16 KiB for a block that arrives over several reads. h11 is
+        # pinned because another HTTP parser would drop the bound.
         proxy_headers=False,
         http="h11",
         h11_max_incomplete_event_size=MAX_HEADER_BYTES,

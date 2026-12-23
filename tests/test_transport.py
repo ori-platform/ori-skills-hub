@@ -1087,17 +1087,26 @@ def test_launcher_serves_health_over_the_policy(
         port = server.servers[0].sockets[0].getsockname()[1]
 
         def get_health(
-            client: ssl.SSLContext, extra_headers: bytes = b""
+            client: ssl.SSLContext, extra_headers: bytes = b"", pause_after: int = 0
         ) -> tuple[str, str | None, bytes]:
             with (
                 socket.create_connection(("127.0.0.1", port), timeout=_TIMEOUT) as raw,
                 client.wrap_socket(raw, server_hostname="127.0.0.1") as tls,
             ):
-                tls.sendall(
+                request = (
                     b"GET /health HTTP/1.1\r\nHost: hub.test\r\n"
                     + extra_headers
                     + b"Connection: close\r\n\r\n"
                 )
+                if pause_after:
+                    # The server reads the first part before the rest is sent.
+                    tls.sendall(request[:pause_after])
+                    time.sleep(0.3)
+                    request = request[pause_after:]
+                try:
+                    tls.sendall(request)
+                except OSError:
+                    pass
                 response = b""
                 while chunk := tls.recv(65_536):
                     response += chunk
@@ -1108,14 +1117,19 @@ def test_launcher_serves_health_over_the_policy(
         )
         assert (version, group) == ("TLSv1.3", "X25519MLKEM768")
         assert response.startswith(b"HTTP/1.1 200 ")
-        # A header block past the bound is refused before the app sees it.
-        oversized = b"".join(
-            b"X-Pad-%d: %s\r\n" % (index, b"a" * 100) for index in range(200)
+        # A header block still incomplete past MAX_HEADER_BYTES is refused,
+        # and so is one too large to arrive in one read.
+        padding = b"".join(
+            b"X-Pad-%d: %s\r\n" % (index, b"a" * 100) for index in range(6_000)
         )
-        _, _, response = get_health(
-            _peer_client(credentials, "X25519MLKEM768"), oversized
-        )
-        assert response.startswith(b"HTTP/1.1 4"), response[:40]
+        for extra, pause_after in (
+            (padding[:20_000], serve.MAX_HEADER_BYTES + 1024),
+            (padding, 0),
+        ):
+            _, _, response = get_health(
+                _peer_client(credentials, "X25519MLKEM768"), extra, pause_after
+            )
+            assert response.startswith(b"HTTP/1.1 400 "), response[:40]
         with pytest.raises(ssl.SSLError):
             get_health(_peer_client(credentials, "secp521r1"))
     finally:

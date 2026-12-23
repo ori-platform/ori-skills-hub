@@ -1221,35 +1221,66 @@ def test_ipv6_peers_in_one_64_share_one_budget(fixture: Any) -> None:
     assert status_from("::ffff:192.0.2.7") == 429
 
 
-def test_a_read_without_a_peer_address_answers_503(fixture: Any) -> None:
-    app = fixture.app()
-    messages: list[dict[str, Any]] = []
-
-    async def receive() -> dict[str, Any]:
-        return {"type": "http.request", "body": b"", "more_body": False}
-
-    async def send(message: dict[str, Any]) -> None:
-        messages.append(message)
-
-    scope = {
+def _read_scope(path: bytes, client: tuple[str, int] | None) -> dict[str, Any]:
+    return {
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
         "method": "GET",
         "scheme": "https",
-        "path": "/api/skills",
-        "raw_path": b"/api/skills",
+        "path": path.decode(),
+        "raw_path": path,
         "query_string": b"",
         "root_path": "",
         "headers": [(b"host", b"hub.test")],
-        "client": None,
+        "client": client,
         "server": ("hub.test", 443),
     }
-    asyncio.run(app(scope, receive, send))
+
+
+async def _no_body() -> dict[str, Any]:
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+
+def test_a_read_without_a_peer_address_answers_503(fixture: Any) -> None:
+    app = fixture.app()
+    messages: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        messages.append(message)
+
+    asyncio.run(app(_read_scope(b"/api/skills", None), _no_body, send))
     assert messages[0]["status"] == 503
     assert b"".join(m.get("body", b"") for m in messages[1:]) == (
         b'{"error":"unavailable","v":1}'
     )
+
+
+def test_a_read_holds_its_slot_until_its_body_is_sent(fixture: Any) -> None:
+    limiter = ReadLimiter(
+        reads_per_window=100, window_seconds=60, max_clients=10, max_concurrent=1
+    )
+    app = fixture.app(read_limiter=limiter)
+    held_while_sending: list[bool] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            held_while_sending.append(not limiter.enter())
+
+    asyncio.run(app(_read_scope(b"/api/skills", ("192.0.2.1", 1)), _no_body, send))
+    assert held_while_sending == [True]
+    assert limiter.enter()
+    limiter.leave()
+
+    async def failing_send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            raise OSError("the client went away")
+
+    with pytest.raises(OSError):
+        asyncio.run(
+            app(_read_scope(b"/api/skills", ("192.0.2.1", 1)), _no_body, failing_send)
+        )
+    assert limiter.enter()
 
 
 def test_public_reads_answer_503_past_the_concurrent_bound(fixture: Any) -> None:
