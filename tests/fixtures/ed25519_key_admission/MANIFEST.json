@@ -1,0 +1,10 @@
+{
+  "source_repository": "ori-platform/ori-specs",
+  "source_path": "ed25519-key-admission",
+  "source_commit": "e4c33bdb4a630c0282acaa073eaec70ed1e0a764",
+  "contract_version": "v1",
+  "note": "Vendored byte for byte from the source commit; never edited here. The digest detects a local edit; the source commit is the provenance trail.",
+  "files": {
+    "vectors-v1.json": "61417302b3b22ee298c3f060b89085dd7c10ef33d500f9c69e82f4294d1a716b"
+  }
+}

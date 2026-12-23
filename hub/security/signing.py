@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from hub.core.errors import SignatureVerificationError
+from hub.security.ed25519_keys import admit_public_key
 
 SIGNATURE_PREFIX: Final = "ed25519:"
 ARTIFACT_DIGEST_PREFIX: Final = "sha256:"
@@ -95,7 +96,7 @@ def decode_public_key(public_key_b64: str) -> bytes:
 
 def _load_public_key(public_key_b64: str) -> Ed25519PublicKey:
     try:
-        return Ed25519PublicKey.from_public_bytes(decode_public_key(public_key_b64))
+        return admit_public_key(decode_public_key(public_key_b64))
     except ValueError as exc:
         raise SignatureVerificationError(
             "public key is not valid Ed25519 material"

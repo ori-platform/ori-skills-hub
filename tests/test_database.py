@@ -14,6 +14,7 @@ from typing import Any, TypeVar
 import pytest
 from alembic import command
 from alembic.config import Config
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -40,7 +41,11 @@ from hub.security.author_identity import AuthorIdentityService
 _T = TypeVar("_T")
 _ARTIFACT_DIGEST = f"sha256:{'a' * 64}"
 _MANIFEST_DIGEST = f"sha256:{'b' * 64}"
-_AUTHOR_PUBLIC_KEY = base64.b64encode(bytes(range(32))).decode("ascii")
+_AUTHOR_PUBLIC_KEY = base64.b64encode(
+    Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+    .public_key()
+    .public_bytes_raw()
+).decode("ascii")
 
 
 def _run(awaitable: Coroutine[Any, Any, _T]) -> _T:

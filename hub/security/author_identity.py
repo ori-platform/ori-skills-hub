@@ -18,6 +18,7 @@ from hub.core.errors import HubError, SignatureVerificationError
 from hub.db._identity_repository import AuthorIdentityRepository
 from hub.db._models import AuthorModel
 from hub.db.session import Database
+from hub.security.ed25519_keys import admit_public_key
 from hub.security.signing import decode_public_key
 
 AUTHOR_BEARER_KIND: Final = "author_bearer_v1"
@@ -118,7 +119,8 @@ def _key_identity(public_key_b64: str) -> tuple[str, str]:
     )
     try:
         public_key_bytes = decode_public_key(clean_key)
-    except SignatureVerificationError as exc:
+        admit_public_key(public_key_bytes)
+    except (SignatureVerificationError, ValueError) as exc:
         raise InvalidAuthorIdentityError(
             "public_key_b64 is not a valid Ed25519 key"
         ) from exc
