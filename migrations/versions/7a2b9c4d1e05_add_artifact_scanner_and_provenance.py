@@ -96,7 +96,36 @@ def downgrade() -> None:
             "or migrate scanner and author provenance first"
         )
 
-    op.drop_column("artifacts", "author_artifact_signature")
-    op.drop_column("artifacts", "author_artifact_digest")
-    op.drop_column("artifacts", "scanner_detail")
-    op.drop_column("artifacts", "scanner_verdict")
+    # A later revision's rebuild of artifacts moves each column's CHECK to the
+    # table, where SQLite's DROP COLUMN refuses to remove it, so the columns
+    # and their checks are dropped by rebuilding the table, which is empty
+    # here. The rebuild drops the table's triggers; they are recreated.
+    triggers = [
+        (name, sql)
+        for name, sql in op.get_bind().execute(
+            sa.text(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+                " AND (tbl_name = 'artifacts' OR sql LIKE '%artifacts%')"
+                " ORDER BY name"
+            )
+        )
+    ]
+    for name, _sql in triggers:
+        op.execute(sa.text(f'DROP TRIGGER "{name}"'))
+    with op.batch_alter_table("artifacts", recreate="always") as batch:
+        for check in (
+            "author_artifact_signature_set",
+            "author_artifact_digest_valid",
+            "scanner_detail_bounded",
+            "scanner_verdict_valid",
+        ):
+            batch.drop_constraint(op.f(f"ck_artifacts_{check}"), type_="check")
+        for column in (
+            "author_artifact_signature",
+            "author_artifact_digest",
+            "scanner_detail",
+            "scanner_verdict",
+        ):
+            batch.drop_column(column)
+    for _name, sql in triggers:
+        op.execute(sa.text(sql))

@@ -23,31 +23,8 @@ from hub.db import Database
 # constraint with its clauses, each CHECK expression and the table options
 # after the column list. Constraint names are
 # not compared; they change no enforcement. Column defaults are compared apart,
-# because some differ today.
+# from PRAGMA table_info with outer parentheses removed.
 _KINDS = ("trigger", "table", "index")
-
-# Column defaults that differ between the two paths today, as
-# (table, column): (migrated, bootstrap), each as PRAGMA table_info gives it
-# with outer parentheses removed. The test fails if this list is not exact, so
-# a new difference and a reconciled one both fail it.
-_KNOWN_DEFAULT_DIFFERENCES: dict[tuple[str, str], tuple[str | None, str | None]] = {
-    # Added to existing tables by migration with a backfill default; the model
-    # declares none.
-    ("artifacts", "author_artifact_digest"): (
-        "'sha256:0000000000000000000000000000000000000000000000000000000000000000'",
-        None,
-    ),
-    ("artifacts", "author_artifact_signature"): ("'unavailable'", None),
-    ("artifacts", "scanner_verdict"): ("'unavailable'", None),
-    # The migration declares a server default where the model declares only a
-    # Python-side default.
-    ("scan_jobs", "attempt_count"): ("'0'", None),
-    ("scan_jobs", "detail"): ("''", None),
-    ("scan_jobs", "stats_json"): ("'{}'", None),
-    # An integer literal on one path and a text literal on the other; the
-    # column's integer affinity stores both as 0.
-    ("skill_versions", "requires_scan"): ("0", "'0'"),
-}
 
 
 def _normalise(sql: str) -> str:
@@ -286,4 +263,4 @@ def test_bootstrap_schema_matches_migrated_schema(
         for column in migrated_defaults
         if migrated_defaults[column] != bootstrap_defaults[column]
     }
-    assert differing_defaults == _KNOWN_DEFAULT_DIFFERENCES
+    assert not differing_defaults

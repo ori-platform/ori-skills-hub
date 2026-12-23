@@ -20,6 +20,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     event,
+    false,
     func,
     text,
 )
@@ -1432,7 +1433,7 @@ class SkillVersionModel(Base):
         Boolean, nullable=False, default=False, server_default="0"
     )
     requires_scan: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, server_default="0"
+        Boolean, nullable=False, default=False, server_default=false()
     )
     downloads: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
@@ -1560,7 +1561,9 @@ class ScanJobModel(Base):
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
     provider_analysis_id: Mapped[str | None] = mapped_column(String(512))
     state: Mapped[str] = mapped_column(String(32), nullable=False)
-    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     next_attempt_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.current_timestamp()
     )
@@ -1570,8 +1573,12 @@ class ScanJobModel(Base):
     last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     verdict: Mapped[str | None] = mapped_column(String(32))
-    detail: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
-    stats_json: Mapped[str] = mapped_column(String(4096), nullable=False, default="{}")
+    detail: Mapped[str] = mapped_column(
+        String(1024), nullable=False, default="", server_default=""
+    )
+    stats_json: Mapped[str] = mapped_column(
+        String(4096), nullable=False, default="{}", server_default="{}"
+    )
     correlation_id: Mapped[str] = mapped_column(String(255), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     author_upload_digest: Mapped[str] = mapped_column(String(71), nullable=False)
