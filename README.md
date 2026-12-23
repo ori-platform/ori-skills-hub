@@ -362,7 +362,12 @@ accepted; links, sparse files, devices, traversal, duplicate paths, ambiguous
 manifests, YAML aliases, and non-JSON manifest values fail closed.
 
 Default limits are 10 MiB compressed, 64 MiB expanded tar data, 512 members,
-16 MiB per file, 48 MiB total file payload, and 512 KiB for `skill.yaml`.
+16 MiB per file, 48 MiB total file payload, and 512 KiB for `skill.yaml`. The
+manifest is parsed to at most 32 levels of nesting, 20,000 nodes and 1,000
+entries in one sequence or mapping, as skills-package/v2 bounds it. Publication
+refuses a package carrying `hooks.py`, as a file or a directory and in any
+letter case, beside its `skill.yaml`: runtimes refuse community hooks, and the
+skill would run without them.
 Rebuilds preserve safe member paths and non-manifest payloads, normalize
 untrusted archive metadata, and require every manifest field except the
 top-level `signature` to remain semantically unchanged.

@@ -25,6 +25,7 @@ from hub.core.errors import (
     PublishConflictError,
     PublishReplayError,
     SignatureVerificationError,
+    SkillValidationError,
 )
 from hub.core.models import PublishResult, ScannerVerdict, SkillStatus
 from hub.core.publish import Scanner, publish_skill
@@ -93,14 +94,15 @@ def _run(awaitable: Coroutine[Any, Any, _T]) -> _T:
     return asyncio.run(awaitable)
 
 
-def _tarball(manifest_yaml: bytes) -> bytes:
+def _tarball(manifest_yaml: bytes, *extra: tuple[str, bytes]) -> bytes:
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as archive:
-        member = tarfile.TarInfo("skill.yaml")
-        member.type = tarfile.REGTYPE
-        member.mode = 0o644
-        member.size = len(manifest_yaml)
-        archive.addfile(member, io.BytesIO(manifest_yaml))
+        for name, payload in (("skill.yaml", manifest_yaml), *extra):
+            member = tarfile.TarInfo(name)
+            member.type = tarfile.REGTYPE
+            member.mode = 0o644
+            member.size = len(payload)
+            archive.addfile(member, io.BytesIO(payload))
     return gzip.compress(raw.getvalue(), compresslevel=9, mtime=0)
 
 
@@ -344,6 +346,26 @@ def test_garbage_author_metadata_fails_before_any_side_effect(
             )
             with pytest.raises(SignatureVerificationError):
                 await harness.publish(upload, author_metadata=garbage)
+
+            assert not await harness.repository.skill_version_exists(
+                name="energy", version="1.0.0"
+            )
+            assert list(harness.storage.objects_dir.iterdir()) == []
+        finally:
+            await harness.database.dispose()
+
+    _run(scenario())
+
+
+def test_a_package_carrying_hooks_is_refused_before_any_side_effect(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        harness = await _setup(tmp_path)
+        try:
+            upload = _tarball(_MANIFEST_YAML, ("hooks.py", b"VALUE = 1\n"))
+            with pytest.raises(SkillValidationError, match="may not carry hooks.py"):
+                await harness.publish(upload)
 
             assert not await harness.repository.skill_version_exists(
                 name="energy", version="1.0.0"

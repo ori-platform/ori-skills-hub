@@ -32,6 +32,12 @@ from hub.security.signing import canonical_manifest_bytes, decode_signature
 _TAR_BLOCK_SIZE: Final = 512
 _TAR_END_SIZE: Final = _TAR_BLOCK_SIZE * 2
 _SKILL_YAML_NAME: Final = "skill.yaml"
+_HOOKS_NAME: Final = "hooks.py"
+# skills-package/v2 manifest admission limits, as the runtime's manifest
+# loader applies them; parsing precedes signature verification.
+_MAX_YAML_DEPTH: Final = 32
+_MAX_YAML_NODES: Final = 20_000
+_MAX_YAML_COLLECTION_ENTRIES: Final = 1_000
 _WINDOWS_RESERVED_NAMES: Final = frozenset(
     {
         "aux",
@@ -90,6 +96,7 @@ class SkillYamlDocument:
 
     path: str
     mapping: dict[str, object]
+    carries_hooks: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +116,11 @@ class _ArchiveInspection:
 class _StrictSafeLoader(yaml.SafeLoader):  # type: ignore[misc]
     """SafeLoader variant that rejects ambiguous or non-string mapping keys."""
 
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._depth = 0
+        self._node_count = 0
+
     def compose_node(self, parent: object, index: object) -> object:
         if self.check_event(AliasEvent):
             event = self.peek_event()
@@ -118,7 +130,36 @@ class _StrictSafeLoader(yaml.SafeLoader):  # type: ignore[misc]
                 "YAML aliases are not permitted",
                 event.start_mark,
             )
-        return cast(object, super().compose_node(parent, index))
+        self._node_count += 1
+        if self._node_count > _MAX_YAML_NODES:
+            raise TarballLimitError(f"skill.yaml has more than {_MAX_YAML_NODES} nodes")
+        self._depth += 1
+        if self._depth > _MAX_YAML_DEPTH:
+            raise TarballLimitError(
+                f"skill.yaml nests deeper than {_MAX_YAML_DEPTH} levels"
+            )
+        try:
+            return cast(object, super().compose_node(parent, index))
+        finally:
+            self._depth -= 1
+
+    def compose_sequence_node(self, anchor: object) -> object:
+        node = super().compose_sequence_node(anchor)
+        if len(node.value) > _MAX_YAML_COLLECTION_ENTRIES:
+            raise TarballLimitError(
+                "skill.yaml has a sequence with more than "
+                f"{_MAX_YAML_COLLECTION_ENTRIES} entries"
+            )
+        return cast(object, node)
+
+    def compose_mapping_node(self, anchor: object) -> object:
+        node = super().compose_mapping_node(anchor)
+        if len(node.value) > _MAX_YAML_COLLECTION_ENTRIES:
+            raise TarballLimitError(
+                "skill.yaml has a mapping with more than "
+                f"{_MAX_YAML_COLLECTION_ENTRIES} keys"
+            )
+        return cast(object, node)
 
     def construct_mapping(
         self,
@@ -430,6 +471,19 @@ def _inspect_tarball(
             "archive must contain one skill.yaml at root or one directory deep"
         )
     manifest = manifests[0]
+    package_root = manifest.path.rpartition("/")[0]
+    hooks_path = (
+        f"{package_root}/{_HOOKS_NAME}" if package_root else _HOOKS_NAME
+    ).casefold()
+    # A member under hooks.py makes it a directory, which the runtime refuses too.
+    if any(
+        member.name.casefold() == hooks_path
+        or member.name.casefold().startswith(f"{hooks_path}/")
+        for member in members
+    ):
+        manifest = SkillYamlDocument(
+            path=manifest.path, mapping=manifest.mapping, carries_hooks=True
+        )
     if "/" in manifest.path:
         package_root = manifest.path.split("/", 1)[0]
         if any(
