@@ -167,7 +167,7 @@ negation are one key. Registration and key rotation refuse with 409 any key
 whose identity matches a stored key, including revoked keys and other
 authors' keys. The migration that fingerprints stored keys by identity fails
 closed if two stored author keys share one identity, and names their author
-key ids. Those records cannot be told apart, so an operator must decide which
+key ids. Those keys share one key identity, so an operator must decide which
 to keep and migrate or remove the others explicitly before retrying the
 upgrade.
 
