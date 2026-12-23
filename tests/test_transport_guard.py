@@ -149,6 +149,9 @@ _CONNECTION_METHODS = frozenset(
         "start_tls",
         "open_unix_connection",
         "start_unix_server",
+        "create_unix_connection",
+        "create_unix_server",
+        "connect_accepted_socket",
     }
 )
 _TLS_KEYWORDS = frozenset({"ssl", "tls", "tls_standard_compatible", "ssl_context"})
@@ -287,6 +290,31 @@ def _import_violations(node: ast.Import | ast.ImportFrom, path: Path) -> list[st
     return found
 
 
+def _write_targets(node: ast.AST) -> list[ast.expr]:
+    """Every target a statement writes, unpacking included."""
+
+    if isinstance(node, ast.Assign):
+        roots = list(node.targets)
+    elif isinstance(node, ast.AugAssign | ast.AnnAssign | ast.For | ast.AsyncFor):
+        roots = [node.target]
+    elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+        roots = [node.optional_vars]
+    elif isinstance(node, ast.NamedExpr | ast.comprehension):
+        roots = [node.target]
+    else:
+        return []
+    targets: list[ast.expr] = []
+    while roots:
+        target = roots.pop()
+        if isinstance(target, ast.Tuple | ast.List):
+            roots.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            roots.append(target.value)
+        else:
+            targets.append(target)
+    return targets
+
+
 def _passive_positions(tree: ast.AST) -> set[int]:
     """Ids of every node in an annotation or an ``except`` clause's type."""
 
@@ -329,9 +357,8 @@ def violations(source: str, *, path: Path) -> list[str]:
         if isinstance(node, ast.Import | ast.ImportFrom):
             for reason in _import_violations(node, path):
                 refuse(node, reason)
-        if isinstance(node, ast.Assign | ast.AugAssign | ast.AnnAssign) and not policy:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
+        if not policy:
+            for target in _write_targets(node):
                 if isinstance(target, ast.Attribute) and (
                     target.attr in _TLS_ATTRIBUTES
                     or target.attr in _UVICORN_TLS_ATTRIBUTES
@@ -530,6 +557,9 @@ def test_guard_detects_each_bypass() -> None:
         "import xml\nxml.sax.parse('https://h/x', handler)",
         "context.wrap_socket(sock)",
         "ctx.verify_mode = 0",
+        "ctx.check_hostname, ctx.verify_mode = False, 0",
+        "with factory() as ctx.verify_mode:\n    pass",
+        "loop.create_unix_connection(protocol, path, **options)",
     ]
     scan = [
         "import ssl",
@@ -601,6 +631,10 @@ def test_guard_detects_each_bypass() -> None:
         "config.ssl_certfile = 'cert.pem'",
         "config.ssl_context_factory = None",
         "config.ssl = None",
+        "config.ssl_certfile, config.ssl_keyfile = 'c', 'k'",
+        "(config.ssl,) = (None,)",
+        "[config.ssl_context_factory, *rest] = values",
+        "for config.ssl_certfile in files:\n    pass",
         "import uvicorn\nuvicorn.Config(*arguments)",
         "import uvicorn\nuvicorn.Config(*('app', None, None), factory=True)",
     ]
