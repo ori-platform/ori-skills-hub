@@ -87,7 +87,7 @@ reviewable.
 When changing dependencies, edit the `.in` file first, mirror that intent in
 `pyproject.toml`, regenerate the matching `.txt` file with the `uv pip compile`
 command in its header, and review the diff before committing. That command
-resolves for CPython 3.15 on Linux and admits wheels only. `scripts/check_dependency_alignment.py` keeps
+resolves for CPython 3.15 on Linux. `scripts/check_dependency_alignment.py` keeps
 these files from drifting.
 
 ## Development

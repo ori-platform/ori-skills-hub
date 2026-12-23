@@ -26,7 +26,7 @@ python -m pip install --require-hashes -r requirements.txt
 python -m pip install --no-deps .
 ```
 
-`requirements.txt` admits wheels only, resolved for CPython 3.15 on Linux (the command is in its header). A platform with no wheel for a pin fails the install rather than building from source.
+`requirements.txt` is resolved for CPython 3.15 on Linux; the command is in its header.
 
 ## Starting the server
 
@@ -110,7 +110,8 @@ Every class is at generation 1, in `offer` mode:
 What a peer sees:
 
 - A client offering `X25519MLKEM768` negotiates it, even when its first key share is classical: the server asks for the hybrid.
-- A client offering only `x25519` or `secp256r1`, over TLS 1.3 or 1.2, is accepted, as `offer` mode requires.
+- A client offering only `x25519` or `secp256r1` is accepted over TLS 1.3, as `offer` mode requires, and so is one over TLS 1.2 that offers a group the certificate also allows. With an ECDSA P-256 certificate, TLS 1.2 also needs `secp256r1` among the client's groups, so an `x25519`-only TLS 1.2 client is refused; with an RSA certificate it is accepted.
+- Between classical groups over TLS 1.3, the client's key share decides which one is used.
 - A client offering only groups outside the list (such as `secp384r1`, `secp521r1`, `x448` or `ffdhe2048`), only finite-field DHE, or TLS 1.1 or older, fails the handshake.
 - The scan client offers exactly the three groups, with a key share for `X25519MLKEM768`. It verifies the scanner's certificate against the certifi bundle, or the file or directory named by `SSL_CERT_FILE` or `SSL_CERT_DIR`. A scanner that accepts no group in the list fails the handshake, and the scan job retries later with the same offer. It connects to VirusTotal directly: it reads no proxy setting (`HTTPS_PROXY`, `ALL_PROXY`) and no `.netrc`, since a connection to an `https://` proxy would be TLS outside the policy.
 
@@ -120,10 +121,10 @@ What a peer sees:
 
 ```bash
 openssl s_client -connect hub.example:8443 -servername hub.example \
-  -groups X25519MLKEM768 -tls1_3 </dev/null 2>&1 | grep -E 'Negotiated|Protocol'
+  -groups X25519MLKEM768 -tls1_3 </dev/null 2>&1 | grep 'Negotiated'
 ```
 
-It prints `Negotiated TLS1.3 group: X25519MLKEM768` and `Protocol: TLSv1.3`. With `-groups secp521r1` the handshake fails with an alert.
+It prints `Negotiated TLS1.3 group: X25519MLKEM768`. Read that line, not `Protocol`: with `-groups secp521r1` the Hub closes the connection without an alert, and `s_client` reports an unexpected end of file yet still prints a `Protocol` line, with `Negotiated TLS1.3 group: <NULL>` (`NID: 0` in some `openssl` releases).
 
 Anything in front of the Hub that ends TLS (a load balancer or proxy) becomes the endpoint of `hub.download` and `hub.upload`. The repository configures none, and none holds this policy. A deployment that adds one keeps the policy only by passing the TLS connection through to the Hub unterminated.
 
@@ -159,7 +160,7 @@ The repository defines no rollback procedure. Downgrade migrations exist, but so
 | Start fails: `the TLS certificate or private key could not be loaded` | A file is unreadable, not PEM, or the key does not match the certificate. |
 | Start fails: `the TLS private key is encrypted ...` | Decrypt the key into the file the setting names. |
 | Start fails, naming another `HUB_*` setting | The value is missing or out of range (see Settings). |
-| A client's handshake fails | It offers no group in the list, or only TLS 1.1 or older. Check with `openssl s_client` above. |
-| Scans stay pending | The scan worker logs `scan worker iteration failed` with the error type; admins can read `/api/admin/skills/scan-metrics` (README, [Malware Scanning](../README.md#malware-scanning)). |
+| A client's handshake fails | It offers no group in the list, or only TLS 1.1 or older, or, over TLS 1.2 with an ECDSA P-256 certificate, not `secp256r1`. Check with `openssl s_client` above. |
+| Scans stay pending | Read the job's last error, its `detail` in the author's scan status (`GET /api/skills/scans/{job_id}`), and the attempts and exhausted jobs in `/api/admin/skills/scan-metrics` (README, [Malware Scanning](../README.md#malware-scanning)). A refused TLS handshake with VirusTotal is a temporary scanner error, `VirusTotal request failed`, retried with backoff until the attempt budget runs out. |
 
 The server's log goes to standard error, and uvicorn's access log to standard output.
