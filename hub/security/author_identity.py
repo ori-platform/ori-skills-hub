@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Final
 
 from hub.core.errors import HubError, SignatureVerificationError
+from hub.core.validation import MAX_AUTHOR_CHARS, identity_defect
 from hub.db._identity_repository import AuthorIdentityRepository
 from hub.db._models import AuthorModel
 from hub.db.session import Database
@@ -109,6 +110,16 @@ def _clean_text(value: str, *, field_name: str, maximum: int) -> str:
             f"{field_name} must not contain control characters"
         )
     return clean_value
+
+
+def _clean_handle(value: str) -> str:
+    # Publication requires a manifest's author to equal the handle, so a handle
+    # manifest admission would refuse as an author could never publish.
+    handle = _clean_text(value, field_name="display_handle", maximum=255)
+    defect = identity_defect(handle, MAX_AUTHOR_CHARS)
+    if defect is not None:
+        raise InvalidAuthorIdentityError(f"display_handle {defect}")
+    return handle
 
 
 def _key_identity(public_key_b64: str) -> tuple[str, str]:
@@ -218,11 +229,7 @@ class AuthorIdentityService:
                 field_name="external_subject",
                 maximum=255,
             ),
-            display_handle=_clean_text(
-                display_handle,
-                field_name="display_handle",
-                maximum=255,
-            ),
+            display_handle=_clean_handle(display_handle),
             public_key_b64=clean_key,
             key_fingerprint=fingerprint,
             credential_kind=AUTHOR_BEARER_KIND,
