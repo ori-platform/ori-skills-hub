@@ -21,9 +21,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from hub.core.errors import ConfigError
 from hub.security.signing import (
     ArtifactSignatureMetadata,
+    _load_public_key,
     _sign_artifact,
     _sign_manifest,
-    decode_public_key,
 )
 
 ROOT_PRIVATE_KEY_B64_ENV: Final = "HUB_ROOT_SIGNING_PRIVATE_KEY_B64"
@@ -55,8 +55,8 @@ class HubPublicTrustAnchors:
     artifact_public_key_b64: str
 
     def __post_init__(self) -> None:
-        decode_public_key(self.manifest_public_key_b64)
-        decode_public_key(self.artifact_public_key_b64)
+        _load_public_key(self.manifest_public_key_b64)
+        _load_public_key(self.artifact_public_key_b64)
 
     def as_dict(self) -> dict[str, str]:
         return {

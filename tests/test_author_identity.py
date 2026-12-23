@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HttpxResponse
 from sqlalchemy import delete, func, insert, select, update
@@ -44,11 +45,16 @@ from hub.web.authors import author_authentication_dependency
 from hub.web.main import create_app, create_configured_app
 
 _T = TypeVar("_T")
-_KEY_ONE = base64.b64encode(bytes(range(32))).decode("ascii")
-_KEY_TWO = base64.b64encode(bytes(reversed(range(32)))).decode("ascii")
-_KEY_THREE = base64.b64encode(bytes(value ^ 0xAA for value in range(32))).decode(
-    "ascii"
-)
+
+
+def _public_key_b64(seed: bytes) -> str:
+    public_key = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+    return base64.b64encode(public_key.public_bytes_raw()).decode("ascii")
+
+
+_KEY_ONE = _public_key_b64(bytes(range(32)))
+_KEY_TWO = _public_key_b64(bytes(reversed(range(32))))
+_KEY_THREE = _public_key_b64(bytes(value ^ 0xAA for value in range(32)))
 _ADMIN_KEY = "a" * 48
 _ADMIN_ACTOR = "admin:bootstrap"
 
