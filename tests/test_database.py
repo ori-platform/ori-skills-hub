@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import sqlite3
 from collections.abc import Coroutine
 from datetime import UTC, datetime
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 import pytest
-from alembic import command
+from alembic import command, op
 from alembic.config import Config
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import delete, func, insert, select, update
@@ -36,6 +37,7 @@ from hub.db._models import (
     SkillVersionModel,
     new_record_id,
 )
+from hub.security import author_identity
 from hub.security.author_identity import AuthorIdentityService
 
 _T = TypeVar("_T")
@@ -46,6 +48,26 @@ _AUTHOR_PUBLIC_KEY = base64.b64encode(
     .public_key()
     .public_bytes_raw()
 ).decode("ascii")
+
+
+_PRE_IDENTITY_REVISION = "c4d2a8f19b73"
+
+
+def _public_key(seed: bytes) -> str:
+    raw = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _negated(public_key_b64: str) -> str:
+    raw = base64.b64decode(public_key_b64)
+    return base64.b64encode(raw[:31] + bytes([raw[31] ^ 0x80])).decode("ascii")
+
+
+def _sha256_of(public_key_b64: str, *, identity: bool) -> str:
+    raw = base64.b64decode(public_key_b64)
+    if identity:
+        raw = raw[:31] + bytes([raw[31] & 0x7F])
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
 def _run(awaitable: Coroutine[Any, Any, _T]) -> _T:
@@ -170,7 +192,7 @@ def test_alembic_upgrade_is_repeatable(
                 "SELECT name FROM sqlite_master WHERE type = 'trigger'"
             )
         }
-    assert revision == ("c4d2a8f19b73",)
+    assert revision == ("e3b7c1d95a20",)
     assert "skill_transition_audit" in tables
     assert triggers == {
         "artifacts_reject_delete",
@@ -314,6 +336,352 @@ def test_identity_migration_refuses_to_discard_identity_history(
 
     assert revision == ("1e9630e268d4",)
     assert {"author_keys", "author_identity_audit"} <= tables
+
+
+def _seed_pre_identity_history(
+    database_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    steps: list[tuple[str, str, str]],
+) -> None:
+    """Write author rows as the Hub did before keys were fingerprinted by identity.
+
+    Each step is (author, operation, key): operation is register or rotate.
+    """
+
+    async def seed() -> None:
+        database = Database(f"sqlite:///{database_path}")
+        service = AuthorIdentityService(database, token_ttl_seconds=300)
+        authors: dict[str, tuple[str, int]] = {}
+        try:
+            for index, (author, operation, key) in enumerate(steps):
+                if operation == "register":
+                    registration = await service.register(
+                        external_subject=f"github:{author}",
+                        display_handle=author,
+                        public_key_b64=key,
+                        authenticated_actor_id="test-bootstrap",
+                        correlation_id=f"seed:{index}",
+                        idempotency_key=f"seed:{index}",
+                    )
+                    identity = registration.author
+                else:
+                    author_id, revision = authors[author]
+                    identity = await service.rotate_key(
+                        author_id=author_id,
+                        public_key_b64=key,
+                        expected_identity_revision=revision,
+                        authenticated_actor_id="test-bootstrap",
+                        reason="seed rotation",
+                        correlation_id=f"seed:{index}",
+                        idempotency_key=f"seed:{index}",
+                    )
+                authors[author] = (identity.author_id, identity.identity_revision)
+        finally:
+            await database.dispose()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(author_identity, "key_identity", lambda raw: raw)
+        _run(seed())
+
+
+def _author_key_state(
+    database_path: Path,
+) -> tuple[dict[str, tuple[str, str]], list[tuple[str, str | None, str | None]]]:
+    with sqlite3.connect(database_path) as connection:
+        keys = {
+            row[0]: (row[1], row[2])
+            for row in connection.execute(
+                "SELECT public_key_b64, author_id, fingerprint FROM author_keys"
+            )
+        }
+        audit = [
+            (row[0], row[1], row[2])
+            for row in connection.execute(
+                "SELECT author_id, prior_key_fingerprint, new_key_fingerprint "
+                "FROM author_identity_audit ORDER BY author_id, transition_number"
+            )
+        ]
+    return keys, audit
+
+
+def test_migration_recomputes_fingerprints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_path = tmp_path / "identity-fingerprints.db"
+    monkeypatch.setenv("HUB_DATABASE_URL", f"sqlite:///{database_path}")
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    command.upgrade(config, _PRE_IDENTITY_REVISION)
+
+    bit_set = [_public_key(bytes([seed]) * 32) for seed in (2, 3, 5)]
+    bit_clear = [_public_key(bytes([seed]) * 32) for seed in (1, 4)]
+    assert all(base64.b64decode(key)[31] & 0x80 for key in bit_set)
+    assert not any(base64.b64decode(key)[31] & 0x80 for key in bit_clear)
+    _seed_pre_identity_history(
+        database_path,
+        monkeypatch,
+        [
+            ("first", "register", bit_set[0]),
+            ("first", "rotate", bit_clear[0]),
+            ("first", "rotate", bit_set[1]),
+            ("second", "register", bit_clear[1]),
+        ],
+    )
+    keys_before, audit_before = _author_key_state(database_path)
+    assert {key: fp for key, (_a, fp) in keys_before.items()} == {
+        key: _sha256_of(key, identity=False) for key in keys_before
+    }
+
+    command.upgrade(config, "head")
+
+    keys_after, audit_after = _author_key_state(database_path)
+    assert {key: fp for key, (_a, fp) in keys_after.items()} == {
+        key: _sha256_of(key, identity=True) for key in keys_after
+    }
+    renamed = {
+        before_fp: keys_after[key][1] for key, (_a, before_fp) in keys_before.items()
+    }
+    assert audit_after == [
+        (
+            author,
+            None if prior is None else renamed[prior],
+            None if new is None else renamed[new],
+        )
+        for author, prior, new in audit_before
+    ]
+    owner_by_fingerprint = {fp: author for author, fp in keys_after.values()}
+    for author, prior, new in audit_after:
+        for fingerprint in (prior, new):
+            if fingerprint is not None:
+                assert owner_by_fingerprint[fingerprint] == author
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        guards = {
+            row[0]: row[1]
+            for row in connection.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+            )
+        }
+    ownership_guard = guards["author_identity_audit_validate_ownership"]
+    assert "new_key.fingerprint <> prior_key.fingerprint" in ownership_guard
+    assert {
+        "author_keys_reject_identity_update",
+        "author_identity_audit_reject_update",
+    } <= set(guards)
+
+    async def use_migrated_identities() -> None:
+        database = Database(f"sqlite:///{database_path}")
+        service = AuthorIdentityService(database, token_ttl_seconds=300)
+        try:
+            with pytest.raises(PersistenceConflictError):
+                await service.register(
+                    external_subject="github:negated",
+                    display_handle="negated",
+                    public_key_b64=_negated(bit_set[0]),
+                    authenticated_actor_id="test-bootstrap",
+                    correlation_id="after:negated",
+                    idempotency_key="after:negated",
+                )
+            first_id = keys_after[bit_set[1]][0]
+            with pytest.raises(PersistenceConflictError):
+                await service.rotate_key(
+                    author_id=first_id,
+                    public_key_b64=_negated(bit_clear[0]),
+                    expected_identity_revision=3,
+                    authenticated_actor_id="test-bootstrap",
+                    reason="reuse a revoked key's negation",
+                    correlation_id="after:reuse",
+                    idempotency_key="after:reuse",
+                )
+            rotated = await service.rotate_key(
+                author_id=first_id,
+                public_key_b64=bit_set[2],
+                expected_identity_revision=3,
+                authenticated_actor_id="test-bootstrap",
+                reason="rotate after the migration",
+                correlation_id="after:rotate",
+                idempotency_key="after:rotate",
+            )
+            assert rotated.public_key_b64 == bit_set[2]
+        finally:
+            await database.dispose()
+
+    _run(use_migrated_identities())
+
+    command.downgrade(config, _PRE_IDENTITY_REVISION)
+    keys_down, _audit_down = _author_key_state(database_path)
+    assert {key: fp for key, (_a, fp) in keys_down.items()} == {
+        key: _sha256_of(key, identity=False) for key in keys_down
+    }
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        audit_fingerprints = {
+            fp
+            for row in connection.execute(
+                "SELECT prior_key_fingerprint, new_key_fingerprint "
+                "FROM author_identity_audit"
+            )
+            for fp in row
+            if fp is not None
+        }
+        legacy_guard = connection.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE name = 'author_identity_audit_validate_ownership'"
+        ).fetchone()[0]
+    assert audit_fingerprints <= {fp for _a, fp in keys_down.values()}
+    assert "new_key.public_key_b64 <> prior_key.public_key_b64" in legacy_guard
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [("first", "register", "K"), ("second", "register", "-K")],
+        [("first", "register", "K"), ("first", "rotate", "-K")],
+    ],
+    ids=["two-authors", "one-author-rotated"],
+)
+def test_migration_refuses_colliding_identities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    steps: list[tuple[str, str, str]],
+) -> None:
+    database_path = tmp_path / "identity-collision.db"
+    monkeypatch.setenv("HUB_DATABASE_URL", f"sqlite:///{database_path}")
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    command.upgrade(config, _PRE_IDENTITY_REVISION)
+    key = _public_key(bytes([2]) * 32)
+    named = {"K": key, "-K": _negated(key)}
+    _seed_pre_identity_history(
+        database_path,
+        monkeypatch,
+        [(author, operation, named[name]) for author, operation, name in steps],
+    )
+    before = _author_key_state(database_path)
+
+    with pytest.raises(RuntimeError, match="share one Ed25519 key identity"):
+        command.upgrade(config, "head")
+
+    with sqlite3.connect(database_path) as connection:
+        revision = connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone()
+    assert revision == (_PRE_IDENTITY_REVISION,)
+    assert _author_key_state(database_path) == before
+
+
+def test_migration_refuses_a_fingerprint_it_would_reassign(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_path = tmp_path / "identity-crossed.db"
+    monkeypatch.setenv("HUB_DATABASE_URL", f"sqlite:///{database_path}")
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    command.upgrade(config, _PRE_IDENTITY_REVISION)
+    first = _public_key(bytes([2]) * 32)
+    second = _public_key(bytes([1]) * 32)
+    first_identity = base64.b64decode(first)
+    first_identity = first_identity[:31] + bytes([first_identity[31] & 0x7F])
+
+    async def seed() -> None:
+        database = Database(f"sqlite:///{database_path}")
+        service = AuthorIdentityService(database, token_ttl_seconds=300)
+        try:
+            for index, key in enumerate((first, second)):
+                await service.register(
+                    external_subject=f"github:{index}",
+                    display_handle=f"author-{index}",
+                    public_key_b64=key,
+                    authenticated_actor_id="test-bootstrap",
+                    correlation_id=f"seed:{index}",
+                    idempotency_key=f"seed:{index}",
+                )
+        finally:
+            await database.dispose()
+
+    # A stored fingerprint that is not its key's: the second key holds the
+    # fingerprint the first key's identity recomputes to.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            author_identity,
+            "key_identity",
+            lambda raw: first_identity if raw == base64.b64decode(second) else raw,
+        )
+        _run(seed())
+    before = _author_key_state(database_path)
+
+    with pytest.raises(RuntimeError, match="equal another key's stored fingerprint"):
+        command.upgrade(config, "head")
+
+    with sqlite3.connect(database_path) as connection:
+        revision = connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone()
+    assert revision == (_PRE_IDENTITY_REVISION,)
+    assert _author_key_state(database_path) == before
+
+
+def _schema_and_key_state(
+    database_path: Path,
+) -> tuple[object, ...]:
+    with sqlite3.connect(database_path) as connection:
+        triggers = sorted(
+            connection.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+            ).fetchall()
+        )
+        revision = connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchall()
+    return (revision, triggers, _author_key_state(database_path))
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize("failing_create", [1, 3])
+def test_identity_fingerprint_migration_is_atomic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    direction: str,
+    failing_create: int,
+) -> None:
+    database_path = tmp_path / "identity-atomic.db"
+    monkeypatch.setenv("HUB_DATABASE_URL", f"sqlite:///{database_path}")
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    command.upgrade(config, _PRE_IDENTITY_REVISION)
+    key = _public_key(bytes([2]) * 32)
+    assert base64.b64decode(key)[31] & 0x80
+    _seed_pre_identity_history(
+        database_path,
+        monkeypatch,
+        [
+            ("first", "register", key),
+            ("first", "rotate", _public_key(bytes([3]) * 32)),
+        ],
+    )
+    target = "head" if direction == "upgrade" else _PRE_IDENTITY_REVISION
+    if direction == "downgrade":
+        command.upgrade(config, "head")
+    before = _schema_and_key_state(database_path)
+
+    execute = op.execute
+    creates: list[str] = []
+
+    def fail_after_the_drops(sqltext: Any, *args: Any, **kwargs: Any) -> None:
+        if str(sqltext).lstrip().startswith("CREATE TRIGGER"):
+            creates.append(str(sqltext))
+            if len(creates) == failing_create:
+                raise RuntimeError("injected failure after the trigger drops")
+        execute(sqltext, *args, **kwargs)
+
+    migrate = command.upgrade if direction == "upgrade" else command.downgrade
+    with monkeypatch.context() as patch:
+        patch.setattr(op, "execute", fail_after_the_drops)
+        with pytest.raises(RuntimeError, match="injected failure"):
+            migrate(config, target)
+
+    assert len(creates) == failing_create
+    assert _schema_and_key_state(database_path) == before
+    migrate(config, target)
+    assert _schema_and_key_state(database_path) != before
 
 
 def test_hub_007_migration_refuses_to_discard_publication_provenance(

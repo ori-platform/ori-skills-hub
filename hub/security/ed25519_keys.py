@@ -8,7 +8,8 @@ Under a point of small order a signature can be made with no private key, and
 under a point of mixed order one private key answers to two encodings. The
 refusal clauses are those of ``ed25519-key-admission/v1`` in ori-specs, whose
 corpus is vendored under ``tests/fixtures/ed25519_key_admission``: RFC 8032
-section 5.1.3 decoding, then small-order and mixed-order points refused.
+section 5.1.3 decoding, then small-order and mixed-order points refused. A key
+is recognised by ``key_identity``, which a key shares with its negation.
 """
 
 from __future__ import annotations
@@ -102,6 +103,21 @@ def refused_public_key_clause(public_key: bytes) -> str | None:
     if not _is_identity(_scalar_mul(_L, point)):
         return CLAUSE_MIXED_ORDER
     return None
+
+
+def key_identity(public_key: bytes) -> bytes:
+    """The bytes a key shares with its negation: y, with the sign of x cleared.
+
+    The holder of a key's scalar a holds -a, which signs under the negated key,
+    and admission refuses neither. A check that recognises a key (a duplicate,
+    a key that must not return) compares this, not the encoding, as
+    ed25519-key-admission/v1 *Recognising a key* requires. Verification still
+    uses the key as supplied.
+    """
+
+    if not isinstance(public_key, bytes) or len(public_key) != _PUBLIC_KEY_BYTES:
+        raise ValueError("an Ed25519 public key is exactly 32 bytes")
+    return public_key[:31] + bytes([public_key[31] & 0x7F])
 
 
 def admit_public_key(public_key: bytes) -> Ed25519PublicKey:

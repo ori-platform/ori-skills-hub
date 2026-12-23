@@ -52,6 +52,7 @@ from hub.security.ed25519_keys import (
     CLAUSE_SMALL_ORDER,
     RefusedPublicKeyError,
     admit_public_key,
+    key_identity,
     refused_public_key_clause,
 )
 from hub.security.hub_keys import HubPublicTrustAnchors, HubSigningKeys
@@ -186,6 +187,18 @@ def test_admission_refuses_wrong_length_and_type(value: Any) -> None:
         refused_public_key_clause(value)
     with pytest.raises(ValueError):
         admit_public_key(value)
+    with pytest.raises(ValueError):
+        key_identity(value)
+
+
+def test_a_key_and_its_negation_share_one_identity() -> None:
+    for case in VECTORS["negated_keys"]:
+        key = bytes.fromhex(case["public_key_hex"])
+        negated = bytes.fromhex(case["negated_public_key_hex"])
+        assert key != negated
+        assert key_identity(key) == key_identity(negated)
+        assert key_identity(key)[31] & 0x80 == 0
+        assert key_identity(key)[:31] == key[:31]
 
 
 def test_an_honest_key_and_its_negation_are_admitted_and_verify() -> None:
