@@ -398,10 +398,10 @@ def test_tier_b_action_escalation_requires_explicit_approval() -> None:
         ([], "actions.available must be a non-empty array"),
         ([42], r"actions.available\[0\] must be a mapping"),
         ([{"tier": "A"}], r"actions.available\[0\]\.name"),
-        ([{"name": "alert_operator"}], r"actions.available\[0\]\.tier"),
+        ([{"name": "alert_operator"}], r"actions.available\[alert_operator\]\.tier"),
         (
             [{"name": "alert_operator", "tier": "E"}],
-            r"actions.available\[0\]\.tier",
+            r"actions.available\[alert_operator\]\.tier",
         ),
     ],
 )
