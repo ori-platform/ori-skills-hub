@@ -15,19 +15,52 @@ from alembic.config import Config
 from hub.db import Database
 
 # Triggers and indexes are compared by name and by normalised SQL. Tables are
-# compared by name and by column (name, type, NOT NULL, primary key position),
-# not by their CREATE TABLE text: the text differs today in column order,
-# constraint order and the parenthesisation of defaults, none of which changes
-# what the database enforces. The CHECK, UNIQUE and FOREIGN KEY constraints
-# inside a table are therefore not compared here; they differ between the two
-# paths today in ways that change enforcement, so comparing them needs a
-# ruling on which side is right.
+# compared by what they enforce, not by their CREATE TABLE text, which differs
+# in column order, constraint order and the parenthesisation of defaults: each
+# column (name, type, NOT NULL, primary key position), each foreign key, each
+# UNIQUE constraint and each CHECK expression. Constraint names are not
+# compared; they change no enforcement.
 _KINDS = ("trigger", "table", "index")
 
 
 def _normalise(sql: str) -> str:
     without_guard = re.sub(r"\bIF\s+NOT\s+EXISTS\b", "", sql, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", without_guard).strip()
+
+
+def _checks(sql: str) -> list[str]:
+    """Every CHECK expression in a CREATE TABLE statement, normalised."""
+
+    found: list[str] = []
+    for match in re.finditer(r"\bCHECK\s*\(", sql, flags=re.IGNORECASE):
+        if _quoted_at(sql, match.start()):
+            continue
+        depth, index, quote = 1, match.end(), ""
+        while depth:
+            char = sql[index]
+            if quote:
+                if char == quote:
+                    quote = ""
+            elif char in "'\"":
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            index += 1
+        found.append(_normalise(sql[match.end() : index - 1]))
+    return sorted(found)
+
+
+def _quoted_at(sql: str, position: int) -> bool:
+    quote = ""
+    for char in sql[:position]:
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+    return bool(quote)
 
 
 def _objects(database_path: Path) -> dict[str, dict[str, str]]:
@@ -41,8 +74,28 @@ def _objects(database_path: Path) -> dict[str, dict[str, str]]:
         for kind, name, sql in rows:
             if kind == "table":
                 columns = connection.execute(f'PRAGMA table_info("{name}")').fetchall()
+                foreign_keys = connection.execute(
+                    f'PRAGMA foreign_key_list("{name}")'
+                ).fetchall()
+                unique = [
+                    tuple(
+                        column[2]
+                        for column in connection.execute(
+                            f'PRAGMA index_info("{index[1]}")'
+                        )
+                    )
+                    for index in connection.execute(f'PRAGMA index_list("{name}")')
+                    if index[3] == "u"
+                ]
                 found[kind][name] = repr(
-                    sorted((c[1], c[2].upper(), c[3], c[5]) for c in columns)
+                    (
+                        sorted((c[1], c[2].upper(), c[3], c[5]) for c in columns),
+                        # (table, from, to, on update, on delete, match), by
+                        # position within each key.
+                        sorted(tuple(key[1:]) for key in foreign_keys),
+                        sorted(unique),
+                        _checks(sql),
+                    )
                 )
             else:
                 found[kind][name] = _normalise(sql)
