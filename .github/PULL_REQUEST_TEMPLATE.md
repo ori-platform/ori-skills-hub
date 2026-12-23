@@ -27,8 +27,8 @@
 
 - [ ] Upload/publish paths verify before storage
 - [ ] Hub never imports or executes skill hook code
-- [ ] Any skill declaring Tier C or Tier D action authority enters `pending_review`
-- [ ] Tier C/D skills are not publicly listed or downloadable until admin approval
+- [ ] Any skill declaring Tier C action authority enters `pending_review`, and any declaring Tier D is refused
+- [ ] Tier C skills are not publicly listed or downloadable until admin approval
 - [ ] Hub root Ed25519 signing uses `cryptography` and matches runtime canonical payload behavior
 - [ ] Invalid signatures, tampered tarballs, malformed YAML, and traversal attempts have negative tests where applicable
 
