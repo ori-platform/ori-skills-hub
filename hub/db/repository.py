@@ -13,8 +13,10 @@ from typing import NoReturn
 from sqlalchemy import (
     ColumnElement,
     Integer,
+    LargeBinary,
     Select,
     and_,
+    cast,
     func,
     insert,
     literal,
@@ -423,8 +425,12 @@ class HubRepository:
             SkillVersionModel.status == SkillStatus.LISTED.value,
             # skills-hub-api/v1 *Name*: a name outside its grammar is one no v1
             # read can reach, so the list does not show it. GLOB is SQLite's
-            # case-sensitive, byte-wise pattern match.
+            # case-sensitive, byte-wise pattern match. SQLite's GLOB and text
+            # length() stop at a NUL; equal text and byte lengths rule a NUL
+            # out, so the patterns judge the whole name.
             func.length(SkillVersionModel.name) <= _MAX_PUBLIC_NAME_CHARS,
+            func.length(SkillVersionModel.name)
+            == func.length(cast(SkillVersionModel.name, LargeBinary)),
             SkillVersionModel.name.op("GLOB", is_comparison=True)("[A-Za-z0-9]*"),
             ~SkillVersionModel.name.op("GLOB", is_comparison=True)("*[^A-Za-z0-9._-]*"),
         )

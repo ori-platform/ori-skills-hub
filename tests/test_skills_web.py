@@ -669,8 +669,9 @@ def test_oversized_upload_is_rejected_at_ingress(tmp_path: Path) -> None:
 
 
 def _manifest(name: str, version: str, *, tier: str = "A") -> bytes:
+    # A JSON string is a YAML double-quoted scalar: it carries any name.
     return f"""\
-name: {name}
+name: {json.dumps(name)}
 version: {version}
 author: test-author
 triggers:
@@ -1001,7 +1002,7 @@ def test_reads_show_only_names_and_versions_in_v1_forms(fixture: Any) -> None:
     # Publication admits names and versions skills-hub-api/v1 cannot carry; no
     # v1 read can fetch them, so the list and the detail do not show them.
     client = TestClient(fixture.app())
-    for name in ("alpha", "café", "a b", "x" * 70, "beta", "a-b_c.d"):
+    for name in ("alpha", "café", "a b", "a\x00 b", "x" * 70, "beta", "a-b_c.d"):
         _publish(client, fixture, name, "1.0.0")
     for version in ("1.0.0", "1.0\u200b", "v" * 40, "2.0.0"):
         _publish(client, fixture, "zz", version)
