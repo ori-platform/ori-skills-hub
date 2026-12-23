@@ -276,6 +276,29 @@ anchor before extracting the archive. The Hub verifies the stored
 content-addressed object before incrementing its download counter; unavailable
 or corrupted artifacts return `503` without incrementing the counter.
 
+Each client may make `HUB_PUBLIC_READS_PER_MINUTE` public reads (default 300)
+in a fixed 60-second window; past that it is answered `429 rate_limited` with
+`Retry-After`. A client is its peer address: an IPv4 address, or the /64 that
+holds an IPv6 address, with an IPv4-mapped address counted as its IPv4
+address. The Hub tracks at most `HUB_PUBLIC_READ_MAX_CLIENTS` clients (default
+10,000); while every tracked window is still open, a new client is answered
+`503 unavailable` with `Retry-After`. At most `HUB_PUBLIC_READ_MAX_CONCURRENT`
+public reads (default 64) are answered at once; a read past that is answered
+`503 unavailable` with `Retry-After: 1`. These counts are kept in each Hub
+process on its own. A party holding more addresses or IPv6 /64s than
+`HUB_PUBLIC_READ_MAX_CLIENTS` can hold every tracked window open, so that new
+clients are answered `503` meanwhile.
+
+These bounds cover the public reads only, not publishing or the author and
+admin routes.
+
+`python -m hub.web.serve` takes each client from its socket's peer address,
+never from a forwarded header. It answers `400` to a request whose header block
+is still incomplete past 16 KiB. A block that arrives whole in one read of the
+event loop, at most 256 KiB, is parsed whatever its size, so a header block
+holds at most 256 KiB. With up to 64 concurrent reads of a 16 MiB artifact
+each, the bodies of downloads in flight hold up to about 1 GiB per process.
+
 ## Hub Signing Keys
 
 The Hub uses distinct APIs for the two signing profiles in

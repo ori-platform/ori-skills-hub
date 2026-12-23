@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Annotated, NoReturn
 
 from fastapi import (
@@ -19,7 +20,7 @@ from fastapi import (
 from fastapi.routing import APIRoute
 from starlette.convertors import Convertor, register_url_convertor
 from starlette.routing import Match
-from starlette.types import Scope
+from starlette.types import Receive, Scope, Send
 
 from hub.core.errors import (
     PublishAuthorMismatchError,
@@ -32,6 +33,7 @@ from hub.core.errors import (
 )
 from hub.core.models import PublishResult
 from hub.core.publish import Scanner, publish_skill
+from hub.core.read_limit import ReadLimiter, Refused, client_key
 from hub.db.errors import (
     InvalidStateTransitionError,
     PersistenceConflictError,
@@ -188,6 +190,26 @@ class _LiteralPathRoute(APIRoute):
         return super().matches(scope)
 
 
+class _SlotHeldResponse(Response):
+    """A response that gives its read slot back once it has been sent, or has
+    failed to send."""
+
+    def __init__(self, inner: Response, release: Callable[[], None]) -> None:
+        self._inner = inner
+        self._release = release
+        self.status_code = inner.status_code
+        self.background = inner.background
+        self.raw_headers = inner.raw_headers
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            if self.background is not None and self._inner.background is None:
+                self._inner.background = self.background
+            await self._inner(scope, receive, send)
+        finally:
+            self._release()
+
+
 def create_skill_router(
     author_identity_service: AuthorIdentityService,
     *,
@@ -197,6 +219,7 @@ def create_skill_router(
     scanner: Scanner,
     scan_repository: ScanRepository | None = None,
     tarball_limits: TarballLimits = DEFAULT_TARBALL_LIMITS,
+    read_limiter: ReadLimiter,
 ) -> APIRouter:
     """Build publish routes around explicit trusted server components."""
 
@@ -327,24 +350,49 @@ def create_skill_router(
             )
         )
 
+    async def answer_read(raw_path: object, raw_query: bytes) -> Response:
+        if not isinstance(raw_path, bytes):
+            # A server that does not pass the target's bytes cannot be judged.
+            raise public_api.unavailable()
+        read = public_api.parse_read(raw_path, raw_query)
+        if read is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        if read.kind == "list":
+            return await list_page(read)
+        assert read.name is not None
+        if read.kind == "detail":
+            return await detail_page(read, read.name)
+        assert read.version is not None
+        if read.kind == "digest":
+            return await digest(read.name, read.version)
+        return await download(read.name, read.version)
+
     async def public_read(request: Request) -> Response:
-        raw_path = request.scope.get("raw_path")
         try:
-            if not isinstance(raw_path, bytes):
-                # A server that does not pass the target's bytes cannot be judged.
+            # 429 and 503 may answer any read, outside the refusal order.
+            if request.client is None:
                 raise public_api.unavailable()
-            read = public_api.parse_read(raw_path, request.scope["query_string"])
-            if read is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-            if read.kind == "list":
-                return await list_page(read)
-            assert read.name is not None
-            if read.kind == "detail":
-                return await detail_page(read, read.name)
-            assert read.version is not None
-            if read.kind == "digest":
-                return await digest(read.name, read.version)
-            return await download(read.name, read.version)
+            decision = read_limiter.admit(client_key(request.client.host))
+            if isinstance(decision, Refused):
+                if decision.error == "rate_limited":
+                    raise public_api.rate_limited(
+                        retry_after_seconds=decision.retry_after_seconds
+                    )
+                raise public_api.unavailable(
+                    retry_after_seconds=decision.retry_after_seconds
+                )
+            if not read_limiter.enter():
+                raise public_api.unavailable(retry_after_seconds=1)
+            try:
+                response = await answer_read(
+                    request.scope.get("raw_path"), request.scope["query_string"]
+                )
+            except BaseException:
+                read_limiter.leave()
+                raise
+            # The slot is held until the body has been sent, not only until the
+            # answer is built: a download's body is the read's largest cost.
+            return _SlotHeldResponse(response, read_limiter.leave)
         except public_api.Refusal as refusal:
             return public_api.refusal_response(refusal)
 

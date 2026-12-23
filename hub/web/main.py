@@ -17,6 +17,12 @@ from typing import Any
 from hub import __version__
 from hub.core.config import load_from_env
 from hub.core.publish import Scanner
+from hub.core.read_limit import (
+    DEFAULT_MAX_CLIENTS,
+    DEFAULT_READS_PER_WINDOW,
+    DEFAULT_WINDOW_SECONDS,
+    ReadLimiter,
+)
 from hub.core.scan_worker import ScanWorker, ScanWorkerPolicy, WorkerMetrics
 from hub.db.repository import HubRepository
 from hub.db.scans import ScanRepository
@@ -73,6 +79,7 @@ def create_app(
     scanner: Scanner | None = None,
     scan_repository: ScanRepository | None = None,
     scan_worker_metrics: WorkerMetrics | None = None,
+    read_limiter: ReadLimiter | None = None,
     lifespan: Any | None = None,
 ) -> Any:
     try:
@@ -125,6 +132,12 @@ def create_app(
                 signing_keys=hub_signing_keys,
                 scanner=scanner,
                 scan_repository=scan_repository,
+                read_limiter=read_limiter
+                or ReadLimiter(
+                    reads_per_window=DEFAULT_READS_PER_WINDOW,
+                    window_seconds=DEFAULT_WINDOW_SECONDS,
+                    max_clients=DEFAULT_MAX_CLIENTS,
+                ),
             )
         )
         if admin_api_key is None:
@@ -239,6 +252,12 @@ def create_configured_app() -> Any:
         scanner=(scanner),
         scan_repository=scan_repository,
         scan_worker_metrics=worker.metrics if worker is not None else None,
+        read_limiter=ReadLimiter(
+            reads_per_window=config.public_reads_per_minute,
+            window_seconds=DEFAULT_WINDOW_SECONDS,
+            max_clients=config.public_read_max_clients,
+            max_concurrent=config.public_read_max_concurrent,
+        ),
         lifespan=lifespan,
     )
     configured_app.state.hub_database = database

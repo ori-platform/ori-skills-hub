@@ -1072,6 +1072,9 @@ def test_launcher_serves_health_over_the_policy(
     monkeypatch.setenv("HUB_STORAGE_LOCAL_DIR", str(tmp_path / "objects"))
     monkeypatch.delenv("HUB_PUBLISH_ENABLED", raising=False)
     config = serve.build_config(host="127.0.0.1", port=0)
+    assert config.proxy_headers is False
+    assert config.http == "h11"
+    assert config.h11_max_incomplete_event_size == serve.MAX_HEADER_BYTES
     config.log_level = "warning"
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run)
@@ -1083,15 +1086,27 @@ def test_launcher_serves_health_over_the_policy(
             time.sleep(0.05)
         port = server.servers[0].sockets[0].getsockname()[1]
 
-        def get_health(client: ssl.SSLContext) -> tuple[str, str | None, bytes]:
+        def get_health(
+            client: ssl.SSLContext, extra_headers: bytes = b"", pause_after: int = 0
+        ) -> tuple[str, str | None, bytes]:
             with (
                 socket.create_connection(("127.0.0.1", port), timeout=_TIMEOUT) as raw,
                 client.wrap_socket(raw, server_hostname="127.0.0.1") as tls,
             ):
-                tls.sendall(
+                request = (
                     b"GET /health HTTP/1.1\r\nHost: hub.test\r\n"
-                    b"Connection: close\r\n\r\n"
+                    + extra_headers
+                    + b"Connection: close\r\n\r\n"
                 )
+                if pause_after:
+                    # The server reads the first part before the rest is sent.
+                    tls.sendall(request[:pause_after])
+                    time.sleep(0.3)
+                    request = request[pause_after:]
+                try:
+                    tls.sendall(request)
+                except OSError:
+                    pass
                 response = b""
                 while chunk := tls.recv(65_536):
                     response += chunk
@@ -1102,6 +1117,21 @@ def test_launcher_serves_health_over_the_policy(
         )
         assert (version, group) == ("TLSv1.3", "X25519MLKEM768")
         assert response.startswith(b"HTTP/1.1 200 ")
+        # A header block still incomplete past MAX_HEADER_BYTES is refused,
+        # and so is one too large to arrive in one read. Each pauses once its
+        # first part is past the bound, so the 400 is read before the server
+        # closes on the rest.
+        padding = b"".join(
+            b"X-Pad-%d: %s\r\n" % (index, b"a" * 100) for index in range(6_000)
+        )
+        for extra, pause_after in (
+            (padding[:20_000], serve.MAX_HEADER_BYTES + 1024),
+            (padding, 300 * 1024),
+        ):
+            _, _, response = get_health(
+                _peer_client(credentials, "X25519MLKEM768"), extra, pause_after
+            )
+            assert response.startswith(b"HTTP/1.1 400 "), response[:40]
         with pytest.raises(ssl.SSLError):
             get_health(_peer_client(credentials, "secp521r1"))
     finally:

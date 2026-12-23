@@ -134,7 +134,17 @@ _SCAN_CLIENT_KEYWORDS = frozenset(
 )
 #: The ssl and uvicorn names serve.py uses, and its listener's keywords.
 _SERVE_NAMES = frozenset({"ssl.SSLContext", "uvicorn.Config", "uvicorn.Server"})
-_SERVE_CONFIG_KEYWORDS = frozenset({"factory", "host", "port", "ssl_context_factory"})
+_SERVE_CONFIG_KEYWORDS = frozenset(
+    {
+        "factory",
+        "host",
+        "port",
+        "ssl_context_factory",
+        "proxy_headers",
+        "http",
+        "h11_max_incomplete_event_size",
+    }
+)
 _FILE_NAMES: dict[Path, frozenset[str]] = {
     _SCAN: _SCAN_HTTPX_NAMES,
     _SERVE: _SERVE_NAMES,

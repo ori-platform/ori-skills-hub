@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from hub.core.read_limit import ReadLimiter
 from hub.db.repository import HubRepository
 from hub.db.scans import ScanRepository
 from hub.db.session import Database
@@ -140,7 +141,7 @@ class _Fixture:
         self.upload = _tarball()
         self.metadata_json = json.dumps(_signing_keys().sign_artifact(self.upload))
 
-    def app(self) -> Any:
+    def app(self, *, read_limiter: ReadLimiter | None = None) -> Any:
         return create_app(
             author_identity_service=self.identity_service,
             admin_api_key=_ADMIN_API_KEY,
@@ -148,6 +149,7 @@ class _Fixture:
             artifact_storage=self.storage,
             hub_signing_keys=_signing_keys(),
             scanner=_CleanScanner(),
+            read_limiter=read_limiter,
         )
 
     def headers(self, *, idempotency_key: str = "publish-1") -> dict[str, str]:
@@ -658,6 +660,9 @@ def test_oversized_upload_is_rejected_at_ingress(tmp_path: Path) -> None:
                 signing_keys=_signing_keys(),
                 scanner=_CleanScanner(),
                 tarball_limits=TarballLimits(max_archive_bytes=2048),
+                read_limiter=ReadLimiter(
+                    reads_per_window=1, window_seconds=60, max_clients=1
+                ),
             )
         )
         client = TestClient(app)
@@ -1155,3 +1160,163 @@ def test_digest_read_refusals_and_their_groups(fixture: Any) -> None:
         "/api/skills/missing/digest",
     ):
         assert client.get(target).json() == {"error": "bad_request", "v": 1}, target
+
+
+def test_public_reads_answer_429_past_a_clients_budget(fixture: Any) -> None:
+    client = TestClient(
+        fixture.app(
+            read_limiter=ReadLimiter(
+                reads_per_window=2, window_seconds=60, max_clients=10
+            )
+        )
+    )
+    assert client.get("/api/skills").status_code == 200
+    # A refused read counts against the budget like any other.
+    assert client.get("/api/skills/bad!").status_code == 400
+    for path in ("/api/skills", "/api/skills/bad!", f"/api/skills/{'x' * 65}"):
+        response = client.get(path)
+        assert (response.status_code, response.content) == (
+            429,
+            b'{"error":"rate_limited","v":1}',
+        ), path
+        assert response.headers["Retry-After"].isdigit()
+        assert 1 <= int(response.headers["Retry-After"]) <= 60
+    # Only public reads are counted: publishing is not refused.
+    _publish(client, fixture, "energy", "1.0.0")
+
+
+def test_public_reads_answer_503_when_no_client_can_be_tracked(
+    fixture: Any,
+) -> None:
+    app = fixture.app(
+        read_limiter=ReadLimiter(reads_per_window=5, window_seconds=60, max_clients=1)
+    )
+    first = TestClient(app, client=("192.0.2.1", 50000))
+    second = TestClient(app, client=("192.0.2.2", 50000))
+    assert first.get("/api/skills").status_code == 200
+    response = second.get("/api/skills")
+    assert (response.status_code, response.content) == (
+        503,
+        b'{"error":"unavailable","v":1}',
+    )
+    assert response.headers["Retry-After"].isdigit()
+    # The tracked client keeps its own budget.
+    assert first.get("/api/skills").status_code == 200
+
+
+def test_ipv6_peers_in_one_64_share_one_budget(fixture: Any) -> None:
+    app = fixture.app(
+        read_limiter=ReadLimiter(reads_per_window=1, window_seconds=60, max_clients=10)
+    )
+
+    def status_from(host: str) -> int:
+        response = TestClient(app, client=(host, 1)).get("/api/skills")
+        return int(response.status_code)
+
+    assert status_from("2001:db8::1") == 200
+    assert status_from("2001:db8::2") == 429
+    assert status_from("2001:db8:0:0:ffff::9") == 429
+    assert status_from("2001:db8:0:1::1") == 200
+    assert status_from("192.0.2.7") == 200
+    assert status_from("::ffff:192.0.2.7") == 429
+
+
+def _read_scope(path: bytes, client: tuple[str, int] | None) -> dict[str, Any]:
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "https",
+        "path": path.decode(),
+        "raw_path": path,
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"hub.test")],
+        "client": client,
+        "server": ("hub.test", 443),
+    }
+
+
+async def _no_body() -> dict[str, Any]:
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+
+def test_a_read_without_a_peer_address_answers_503(fixture: Any) -> None:
+    app = fixture.app()
+    messages: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        messages.append(message)
+
+    asyncio.run(app(_read_scope(b"/api/skills", None), _no_body, send))
+    assert messages[0]["status"] == 503
+    assert b"".join(m.get("body", b"") for m in messages[1:]) == (
+        b'{"error":"unavailable","v":1}'
+    )
+
+
+def test_a_read_holds_its_slot_until_its_body_is_sent(fixture: Any) -> None:
+    limiter = ReadLimiter(
+        reads_per_window=100, window_seconds=60, max_clients=10, max_concurrent=1
+    )
+    app = fixture.app(read_limiter=limiter)
+    held_while_sending: list[bool] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            held_while_sending.append(not limiter.enter())
+
+    asyncio.run(app(_read_scope(b"/api/skills", ("192.0.2.1", 1)), _no_body, send))
+    assert held_while_sending == [True]
+    assert limiter.enter()
+    limiter.leave()
+
+    async def failing_send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            raise OSError("the client went away")
+
+    with pytest.raises(OSError):
+        asyncio.run(
+            app(_read_scope(b"/api/skills", ("192.0.2.1", 1)), _no_body, failing_send)
+        )
+    assert limiter.enter()
+    limiter.leave()
+
+    # The download, whose body is the largest a read sends.
+    client = TestClient(app, client=("192.0.2.2", 1))
+    _publish(client, fixture, "energy", "1.0.0")
+    download = _read_scope(b"/api/skills/energy/download", ("192.0.2.1", 1))
+    download["query_string"] = b"version=1.0.0"
+    held_while_sending.clear()
+    statuses: list[int] = []
+
+    async def download_send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+        await send(message)
+
+    asyncio.run(app(download, _no_body, download_send))
+    assert statuses == [200]
+    assert held_while_sending == [True]
+    assert limiter.enter()
+
+
+def test_public_reads_answer_503_past_the_concurrent_bound(fixture: Any) -> None:
+    limiter = ReadLimiter(
+        reads_per_window=100, window_seconds=60, max_clients=10, max_concurrent=1
+    )
+    client = TestClient(fixture.app(read_limiter=limiter))
+    assert limiter.enter()
+    response = client.get("/api/skills")
+    assert (response.status_code, response.content) == (
+        503,
+        b'{"error":"unavailable","v":1}',
+    )
+    assert response.headers["Retry-After"] == "1"
+    limiter.leave()
+    # A slot is given back after a refused read and after an answered one.
+    assert client.get("/api/skills/bad!").status_code == 400
+    assert client.get("/api/skills/nothing").status_code == 404
+    assert client.get("/api/skills").status_code == 200
+    assert client.get("/api/skills").status_code == 200

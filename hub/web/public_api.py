@@ -58,10 +58,13 @@ _DETAIL_CURSOR_TAG: Final = b"d:"
 class Refusal(Exception):
     """A read refused with one of the contract's ``error`` reasons."""
 
-    def __init__(self, status_code: int, error: str) -> None:
+    def __init__(
+        self, status_code: int, error: str, *, retry_after_seconds: int | None = None
+    ) -> None:
         super().__init__(error)
         self.status_code = status_code
         self.error = error
+        self.retry_after_seconds = retry_after_seconds
 
 
 def bad_request() -> Refusal:
@@ -84,8 +87,12 @@ def version_unlisted() -> Refusal:
     return Refusal(410, "version_unlisted")
 
 
-def unavailable() -> Refusal:
-    return Refusal(503, "unavailable")
+def unavailable(*, retry_after_seconds: int | None = None) -> Refusal:
+    return Refusal(503, "unavailable", retry_after_seconds=retry_after_seconds)
+
+
+def rate_limited(*, retry_after_seconds: int) -> Refusal:
+    return Refusal(429, "rate_limited", retry_after_seconds=retry_after_seconds)
 
 
 @dataclass(frozen=True)
@@ -114,9 +121,12 @@ def json_response(document: object, *, status_code: int = 200) -> Response:
 
 
 def refusal_response(refusal: Refusal) -> Response:
-    return json_response(
+    response = json_response(
         {"error": refusal.error, "v": 1}, status_code=refusal.status_code
     )
+    if refusal.retry_after_seconds is not None:
+        response.headers["Retry-After"] = str(refusal.retry_after_seconds)
+    return response
 
 
 def parse_read(raw_path: bytes, raw_query: bytes) -> Read | None:
