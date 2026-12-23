@@ -1,0 +1,426 @@
+{
+  "contract": "skills-package/v3 — tier authority",
+  "phase": "package_admission",
+  "note": "Tier D is refused from every package, first-party included. v3 does not schematise Tier D parameters, and carries no vector exercising one — but the refusals themselves are required. A rule with no vector is a rule an implementation can omit and still claim conformance.",
+  "refusal_note": "`error` is the class a conforming loader raises. A Tier D declaration is a validation error, not a security error, and the same one from every package: v2 raised a security error for community packages because provenance decided who held the authority. In v3 nobody holds it, so provenance is not the question. `must_name` lists identifiers the message must contain.",
+  "isolation_note": "Each manifest is valid in every respect except the one the case names. A vector carrying a second defect lets a conforming implementation refuse for that instead and never reach the boundary under test, which reports coverage that does not exist.",
+  "tier_d_in_defaults_note": "The contract's Vectors section asks for a package whose trigger default actions include a Tier D action. No manifest makes that the only defect: an action absent from `actions.available` is refused as an undeclared default, one declared at `D` is refused by the Tier D declaration rule, and one declared below `D` is refused by the minimum-tier rule. The three cases here cover those paths separately rather than one vector that could be refused for any of them.",
+  "action_registry": {
+    "alert_sms": "A",
+    "log_to_dashboard": "A",
+    "terminate_process": "B",
+    "coap_command": "B",
+    "open_protected_circuit": "C",
+    "close_protected_circuit": "C"
+  },
+  "action_registry_note": "Minimum tiers for the actions these cases name. The real registry is runtime-owned and outside this contract; this is a fixture, so a consumer with no registry of its own — an authoring SDK, a catalogue — evaluates these cases against it and reaches the same verdict as a runtime. Physical capability is an outcome on a commissioned zone, never an actuator name: the one requestable outcome is open_protected_circuit at a hard floor, and no entry holds a Tier D floor, because D is a licence a registry entry is in no position to assert. coap_command is present at B and close_protected_circuit at C because the runtime does perform both — under local arm and reset — so a loader refusing it merely as an unknown name has not implemented the rule; the case that refuses it is discriminated by the entry being governed.",
+  "cases": [
+    {
+      "name": "trigger_declaring_tier_d_refused",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "overcurrent",
+            "action_tier": "D"
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "alert_sms",
+              "tier": "A"
+            }
+          ],
+          "defaults": {
+            "overcurrent": [
+              "alert_sms"
+            ]
+          }
+        }
+      },
+      "expect": "refused",
+      "error": "SkillValidationError",
+      "must_name": [
+        "action_tier",
+        "D"
+      ],
+      "why": "Tier D fires before any LLM and cannot be overridden. It is the one tier that removes the operator rather than adding one."
+    },
+    {
+      "name": "first_party_trigger_declaring_tier_d_refused",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "overcurrent",
+            "action_tier": "D"
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "alert_sms",
+              "tier": "A"
+            }
+          ],
+          "defaults": {
+            "overcurrent": [
+              "alert_sms"
+            ]
+          }
+        },
+        "signature": "bundled"
+      },
+      "expect": "refused",
+      "error": "SkillValidationError",
+      "must_name": [
+        "action_tier",
+        "D"
+      ],
+      "why": "The `bundled` sentinel does not buy Tier D. v2 accepted it from packages shipping with the runtime; that was containment, not ownership, and left the safety envelope a property of which skills are installed."
+    },
+    {
+      "name": "tier_d_action_in_available_refused",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "A"
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "alert_sms",
+              "tier": "A"
+            },
+            {
+              "name": "open_protected_circuit",
+              "tier": "D"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "alert_sms"
+            ]
+          }
+        }
+      },
+      "expect": "refused",
+      "error": "SkillValidationError",
+      "must_name": [
+        "open_protected_circuit",
+        "D"
+      ],
+      "why": "An action declared at D names a licence, not a floor. No package holds it; the protective outcome is registered at a hard floor and reaches D only through a safety condition."
+    },
+    {
+      "name": "physical_request_in_tier_a_defaults_dispatches_at_its_floor",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "A"
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "alert_sms",
+              "tier": "A"
+            },
+            {
+              "name": "open_protected_circuit",
+              "tier": "C"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "alert_sms",
+              "open_protected_circuit"
+            ]
+          }
+        }
+      },
+      "expect": "accepted",
+      "why": "The request's own floor governs its dispatch, not the trigger's tier: a Tier A observation may propose an isolation, and the proposal waits for approval at C. The trigger confers nothing either way. The case this replaced encoded a registry entry with a Tier D floor, which the contract now names as a category error rather than a rule to vector.",
+      "registry": "action_registry"
+    },
+    {
+      "name": "default_action_not_declared_in_available_refused",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "A"
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "alert_sms",
+              "tier": "A"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "alert_sms",
+              "log_to_dashboard"
+            ]
+          }
+        }
+      },
+      "expect": "refused",
+      "error": "SkillValidationError",
+      "must_name": [
+        "log_to_dashboard"
+      ],
+      "why": "A v3 invariant in its own right, and the rule that makes the Tier D default-list case untestable in isolation — so it is covered deliberately here rather than incidentally there. `log_to_dashboard` is a Tier A action, so nothing about Tier D is involved."
+    },
+    {
+      "name": "bypass_llm_refused_on_any_trigger",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "A",
+            "bypass_llm": true
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "alert_sms",
+              "tier": "A"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "alert_sms"
+            ]
+          }
+        }
+      },
+      "expect": "refused",
+      "error": "SkillValidationError",
+      "must_name": [
+        "bypass_llm"
+      ],
+      "why": "`bypass_llm` is the Tier D execution property. A package reaching it under another tier would have Tier D behaviour without the label."
+    },
+    {
+      "name": "escalation_to_tier_c_accepted",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "C"
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "open_protected_circuit",
+              "tier": "C"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "open_protected_circuit"
+            ]
+          }
+        }
+      },
+      "expect": "accepted",
+      "why": "A package may raise an action's tier to at most C. The cap is what makes the Tier D prohibition meaningful rather than cosmetic."
+    },
+    {
+      "name": "tier_a_package_accepted",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "A"
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "alert_sms",
+              "tier": "A"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "alert_sms"
+            ]
+          }
+        }
+      },
+      "expect": "accepted"
+    },
+    {
+      "name": "close_protected_circuit_never_requestable_refused",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "C"
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "close_protected_circuit",
+              "tier": "C"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "close_protected_circuit"
+            ]
+          }
+        }
+      },
+      "expect": "refused",
+      "error": "SkillValidationError",
+      "must_name": [
+        "close_protected_circuit"
+      ],
+      "why": "Restoring the load is what local arm and local reset do, under the trip-state rules, at the device. The safety-profile contract forbids it as a profile outcome; refusing it from a package keeps the path closed from the other side. The fixture governs the outcome, so a refusal here proves the never-requestable rule and not merely that the name is unknown.",
+      "registry": "action_registry"
+    },
+    {
+      "name": "legacy_actuator_name_refused_naming_its_outcome",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "C"
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "trip_relay",
+              "tier": "C"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "trip_relay"
+            ]
+          }
+        }
+      },
+      "expect": "refused",
+      "error": "SkillValidationError",
+      "must_name": [
+        "trip_relay",
+        "open_protected_circuit"
+      ],
+      "why": "trip_relay is how a v2 package says open_protected_circuit on the device's zone. A name asserts what is wired; the binding records a circuit mapping, not what the relay is attached to. The refusal names the outcome so an author knows what to write instead."
+    },
+    {
+      "name": "outcome_declared_below_its_floor_refused",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "B",
+            "requires_approval": true
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "open_protected_circuit",
+              "tier": "B"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "open_protected_circuit"
+            ]
+          }
+        }
+      },
+      "registry": "action_registry",
+      "expect": "refused",
+      "error": "SkillValidationError",
+      "must_name": [
+        "open_protected_circuit",
+        "C"
+      ],
+      "why": "Isolating a protected circuit is hard consequence on every zone; the floor is the registry's reviewed judgement and a package cannot lower it. requires_approval is set so the trigger is valid on its own terms and the floor is the only defect."
+    },
+    {
+      "name": "transport_verb_refused_from_a_package",
+      "manifest": {
+        "name": "example-skill",
+        "version": "1.0.0",
+        "author": "example",
+        "triggers": [
+          {
+            "name": "observe",
+            "action_tier": "B",
+            "requires_approval": true
+          }
+        ],
+        "actions": {
+          "available": [
+            {
+              "name": "coap_command",
+              "tier": "B"
+            }
+          ],
+          "defaults": {
+            "observe": [
+              "coap_command"
+            ]
+          }
+        }
+      },
+      "registry": "action_registry",
+      "expect": "refused",
+      "why": "coap_command names a transport and takes its target at dispatch from deployment configuration. Accepting it from a package would keep open the door the outcome vocabulary closes: a physical act requested by name, resolved against nothing commissioned. The fixture governs it at B so this refusal proves the rule and not merely that the name is unknown. requires_approval is set so the trigger is valid on its own terms.",
+      "error": "SkillValidationError",
+      "must_name": [
+        "coap_command"
+      ]
+    }
+  ],
+  "physical_vocabulary_note": "A package requests a physical act as an outcome, resolved on the zone the trigger's sensor belongs to. close_protected_circuit is never requestable from a package — it is reserved to local arm and reset — the actuator-specific legacy names are v2 vocabulary refused in v3 naming the outcome they meant, and the transport verb coap_command is refused because a physical act requested by name and resolved against nothing commissioned is the door this vocabulary closes. Both close_protected_circuit and coap_command are governed in the fixture so a loader refusing them merely as unknown names has not implemented the rule."
+}

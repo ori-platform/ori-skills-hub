@@ -5,6 +5,8 @@
   "contract_version": "v3",
   "note": "Vendored byte for byte from the source commit; never edited here. The digest detects a local edit; the source commit is the provenance trail.",
   "files": {
-    "field-types.json": "cbfdd482937bba807e419d994e89b5f8c5f8007829ee552cefdf7da22d8122f6"
+    "field-types.json": "cbfdd482937bba807e419d994e89b5f8c5f8007829ee552cefdf7da22d8122f6",
+    "tier-authority.json": "aa2c615952c6d92efe39020b6e4132290604292c3ebdb02f2d45c28a7437020a",
+    "tier-b-policy.json": "258bb3e3d4962ba99fc48118fa5c37e17787f8f637ffc86867398c913f90b207"
   }
 }

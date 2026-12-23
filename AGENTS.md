@@ -17,9 +17,10 @@ Unsigned or tampered skill tarballs must be rejected before they are persisted.
 The Hub never weakens [`ori-runtime`](https://github.com/ori-platform/ori-runtime)
 community skill verification. Hub acceptance is not runtime trust.
 
-3. `HUB-3` Tier C/D review gate is mandatory.
-Skills declaring Tier C or Tier D action authority are set to `pending_review`
-and are not listed until admin approval.
+3. `HUB-3` Tier C review gate is mandatory; Tier D is refused.
+Skills declaring Tier C action authority are set to `pending_review` and are
+not listed until admin approval. No package may declare Tier D: admission
+refuses it.
 
 4. `HUB-4` Contracts come from specs.
 Skill package and signing semantics must match [`ori-specs`](https://github.com/ori-platform/ori-specs).
@@ -93,7 +94,7 @@ integrity here directly affects device safety.
    `--require-hashes`. Do not use `pip install -r requirements-dev.txt` without
    hashes in CI.
 
-8. Community skills with Tier C or D actuation remain `pending_review` regardless
+8. Community skills with Tier C actuation remain `pending_review` regardless
    of SLSA provenance status or author reputation. Valid provenance does not imply
    safe code — this is the primary lesson of the TanStack May 2026 incident.
 

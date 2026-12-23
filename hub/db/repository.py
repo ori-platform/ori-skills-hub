@@ -187,7 +187,7 @@ class HubRepository:
             )
         if declares_tier_cd and initial_status is SkillStatus.LISTED:
             raise InvalidStateTransitionError(
-                "Tier C/D skills must enter pending review before listing"
+                "Tier C skills must enter pending review before listing"
             )
         if scan_job is not None and initial_status is not SkillStatus.PENDING_REVIEW:
             raise InvalidStateTransitionError(

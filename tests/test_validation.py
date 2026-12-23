@@ -238,38 +238,28 @@ def test_rejects_duplicate_trigger_names() -> None:
         validate_skill_metadata(skill)
 
 
-def test_rejects_bypass_llm_outside_tier_d() -> None:
+def test_rejects_bypass_llm() -> None:
     skill = _valid_skill()
     _triggers(skill)[0]["bypass_llm"] = True
 
-    with pytest.raises(SkillValidationError, match="outside Tier D"):
+    with pytest.raises(SkillValidationError, match=r"bypass_llm must be false"):
         validate_skill_metadata(skill)
 
 
-def test_tier_d_is_rule_only_and_defaults_to_rule() -> None:
+def test_a_trigger_declaring_tier_d_is_refused() -> None:
     skill = _valid_skill()
-    trigger = _triggers(skill)[0]
-    trigger["action_tier"] = "D"
-    trigger["bypass_llm"] = True
-    del trigger["escalate_to"]
+    _triggers(skill)[0]["action_tier"] = "D"
 
-    result = validate_skill_metadata(skill)
-    assert result.declares_tier_cd is True
-
-    trigger["escalate_to"] = "gateway"
-    with pytest.raises(SkillValidationError, match="must use escalate_to='rule'"):
+    with pytest.raises(SkillValidationError, match=r"action_tier is D"):
         validate_skill_metadata(skill)
 
 
-@pytest.mark.parametrize("tier", ["A", "C", "D"])
+@pytest.mark.parametrize("tier", ["A", "C"])
 def test_post_action_is_rejected_outside_tier_b(tier: str) -> None:
     skill = _valid_skill()
     trigger = _triggers(skill)[0]
     trigger["action_tier"] = tier
     trigger["reasoning_policy"] = "post_action"
-    if tier == "D":
-        trigger["escalate_to"] = "rule"
-        trigger["bypass_llm"] = True
 
     with pytest.raises(SkillValidationError, match="outside Tier B"):
         validate_skill_metadata(skill)
@@ -356,18 +346,11 @@ def test_tier_c_safe_default_must_be_a_declared_tier_a_action() -> None:
     validate_skill_metadata(skill)
 
 
-@pytest.mark.parametrize(
-    "trigger_tier",
-    ["A", "B", "C"],
-)
-def test_tier_d_action_cannot_hide_behind_lower_trigger_authority(
-    trigger_tier: str,
-) -> None:
+def test_an_action_declaring_tier_d_is_refused() -> None:
     skill = _valid_skill()
-    _triggers(skill)[0]["action_tier"] = trigger_tier
     _available(skill)[0]["tier"] = "D"
 
-    with pytest.raises(SkillValidationError, match="non-Tier-D trigger"):
+    with pytest.raises(SkillValidationError, match=r"\]\.tier is D"):
         validate_skill_metadata(skill)
 
 

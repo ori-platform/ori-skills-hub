@@ -99,7 +99,7 @@ body:
       description: "Copy the specific AGENTS.md invariants that apply to this issue."
       placeholder: |
         - **HUB-1**: Verify before storage.
-        - **HUB-3**: Tier C/D skills require review.
+        - **HUB-3**: Tier C skills require review; Tier D is refused.
         - **HUB-8**: The Hub must never execute skill hooks.
         - Hub root Ed25519 signing uses `cryptography` for runtime interoperability.
     validations:
