@@ -161,6 +161,16 @@ An operator must migrate or remove them explicitly before retrying the schema
 upgrade. Downgrade also fails closed after an authenticated identity has been
 registered, preventing silent deletion of key and audit history.
 
+Author keys are recognised by their Ed25519 key identity, the key's 32 bytes
+with bit 255 cleared, as ed25519-key-admission/v1 requires, so a key and its
+negation are one key. Registration and key rotation refuse with 409 any key
+whose identity matches a stored key, including revoked keys and other
+authors' keys. The migration that fingerprints stored keys by identity fails
+closed if two stored author keys share one identity, and names their author
+key ids. Those records cannot be told apart, so an operator must decide which
+to keep and migrate or remove the others explicitly before retrying the
+upgrade.
+
 ## Publish API
 
 Authenticated authors publish a signed skill archive with `POST /api/skills`.
