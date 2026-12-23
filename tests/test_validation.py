@@ -538,8 +538,9 @@ actions:
     assert not marker.exists()
 
 
+# Members of a sibling mapping are the keys an author most likely misplaces.
 @pytest.mark.parametrize(
-    "key", ["description", "Condition", "requires_aproval", "protocol"]
+    "key", ["description", "Condition", "requires_aproval", "protocol", "tier", "type"]
 )
 def test_a_trigger_with_an_unknown_key_is_refused(key: str) -> None:
     skill = _valid_skill()
@@ -553,7 +554,23 @@ def test_a_trigger_with_an_unknown_key_is_refused(key: str) -> None:
     )
 
 
-@pytest.mark.parametrize("key", ["description", "Tier", "condition"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "description",
+        "Tier",
+        "condition",
+        "action_tier",
+        "cooldown_seconds",
+        "escalate_to",
+        "bypass_llm",
+        "reasoning_policy",
+        "approval_timeout_seconds",
+        "safe_default_action",
+        "type",
+        "protocol",
+    ],
+)
 def test_an_action_with_an_unknown_key_is_refused(key: str) -> None:
     skill = _valid_skill()
     action = _available(skill)[0]
