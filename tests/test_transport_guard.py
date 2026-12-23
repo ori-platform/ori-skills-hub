@@ -25,11 +25,14 @@ What it is. transport-security/v1 is proven by handshakes, through each
 endpoint's real connection path, not by a static check. The Hub's governed
 links are ``hub.download`` and ``hub.upload``, served by serve.py's listener,
 and ``hub.scan``, opened by scan.py's client. Each has one construction site,
-which this guard holds to one, and the probes in tests/test_transport.py run
-through it (``_GOVERNED_PATHS``). This guard is the Hub's drift guard around
-those probes: it catches an ordinary change that would open TLS some other
-way. The families in ``_HYGIENE_FAMILIES`` open TLS on no governed link; they
-are refused for hygiene, not as contract enforcement.
+which this guard holds to one, and probes in tests/test_transport.py that
+build it the way production does (``_GOVERNED_PATHS``): the test checks the
+site count and that each named probe calls the site's entry point; that the
+handshake then runs through the site is the probe's own assertion. This guard
+is the Hub's drift guard around those probes: it catches an ordinary change
+that would open TLS some other way. The families in ``_HYGIENE_FAMILIES`` open
+TLS on no governed link; they are refused for hygiene, not as contract
+enforcement.
 
 Its limit: a context or client that reaches a call as a value (a parameter,
 an attribute or a container) is not traced, and neither is deliberate
@@ -53,15 +56,17 @@ _LIMIT = (
 )
 #: Each governed link's one construction site, and the probes that run
 #: through it.
-_GOVERNED_PATHS: dict[str, tuple[Path, str, tuple[str, ...]]] = {
+_GOVERNED_PATHS: dict[str, tuple[Path, str, str, tuple[str, ...]]] = {
     "hub.download and hub.upload": (
         Path("web/serve.py"),
         "uvicorn.Config",
+        "build_config",
         ("test_launcher_serves_health_over_the_policy",),
     ),
     "hub.scan": (
         Path("integrations/scan.py"),
         "httpx.Client",
+        "VirusTotalScanner",
         (
             "test_outbound_client_offers_table_groups",
             "test_outbound_client_completes_with_policy_servers",
@@ -189,6 +194,20 @@ _TLS_ATTRIBUTES = frozenset(
         "verify_flags",
     }
 )
+#: uvicorn Config attributes that set or replace its TLS context.
+_UVICORN_TLS_ATTRIBUTES = frozenset(
+    {
+        "ssl",
+        "ssl_certfile",
+        "ssl_keyfile",
+        "ssl_keyfile_password",
+        "ssl_version",
+        "ssl_cert_reqs",
+        "ssl_ca_certs",
+        "ssl_ciphers",
+        "ssl_context_factory",
+    }
+)
 #: uvicorn keywords that build a context without the policy.
 _UVICORN_TLS_KEYWORDS = frozenset(
     {
@@ -314,7 +333,8 @@ def violations(source: str, *, path: Path) -> list[str]:
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 if isinstance(target, ast.Attribute) and (
-                    target.attr in _TLS_ATTRIBUTES or target.attr.startswith("ssl_")
+                    target.attr in _TLS_ATTRIBUTES
+                    or target.attr in _UVICORN_TLS_ATTRIBUTES
                 ):
                     refuse(node, f"sets .{target.attr}")
 
@@ -413,7 +433,9 @@ def violations(source: str, *, path: Path) -> list[str]:
                 if keyword.arg is not None and keyword.arg not in _SCAN_CLIENT_KEYWORDS:
                     refuse(node, f"{name} with {keyword.arg}=")
         if name == "uvicorn.Config" and path == _SERVE:
-            if len(node.args) > 1:
+            if len(node.args) > 1 or any(
+                isinstance(argument, ast.Starred) for argument in node.args
+            ):
                 refuse(node, f"{name} with more than the app positional")
             for keyword in node.keywords:
                 if (
@@ -423,8 +445,9 @@ def violations(source: str, *, path: Path) -> list[str]:
                     refuse(node, f"{name} with {keyword.arg}=")
         if None in keywords and (
             name in _HTTPX_CLIENTS
-            or (name is not None and _module_in(name, ("uvicorn", "asyncio", "anyio")))
+            or (name is not None and _module_in(name, ("uvicorn",)))
             or method in _CONNECTION_METHODS
+            or (name is not None and name.rsplit(".", 1)[-1] in _CONNECTION_METHODS)
         ):
             refuse(node, f"{name or method} with **keywords")
         for keyword in node.keywords:
@@ -577,6 +600,9 @@ def test_guard_detects_each_bypass() -> None:
         "import uvicorn\nuvicorn.Config('app', log_level='info')",
         "config.ssl_certfile = 'cert.pem'",
         "config.ssl_context_factory = None",
+        "config.ssl = None",
+        "import uvicorn\nuvicorn.Config(*arguments)",
+        "import uvicorn\nuvicorn.Config(*('app', None, None), factory=True)",
     ]
     policy = [
         "import httpx\nhttpx.Client()",
@@ -629,6 +655,12 @@ def test_guard_admits_the_uses_it_names() -> None:
         )
         assert violations(sample, path=_SCAN) == [], sample
     assert violations("from urllib.parse import quote", path=_OUTSIDE) == []
+    for ordinary in (
+        "self.ssl_context = None",
+        "settings.ssl_redirect = True",
+        "import asyncio\nasyncio.to_thread(function, *arguments, **options)",
+    ):
+        assert violations(ordinary, path=_OUTSIDE) == [], ordinary
     assert (
         violations(
             "from hub.security.transport import client_context\nclient_context()",
@@ -643,11 +675,11 @@ def test_guard_admits_the_uses_it_names() -> None:
 def test_each_governed_link_has_one_construction_site_and_its_probes() -> None:
     probe_source = (_HUB.parent / "tests" / "test_transport.py").read_text("utf-8")
     probes = {
-        node.name
+        node.name: node
         for node in ast.walk(ast.parse(probe_source))
         if isinstance(node, ast.FunctionDef)
     }
-    for link, (path, constructor, names) in _GOVERNED_PATHS.items():
+    for link, (path, constructor, entry, names) in _GOVERNED_PATHS.items():
         tree = ast.parse((_HUB / path).read_text(encoding="utf-8"))
         aliases = _aliases(tree, path)
         sites = [
@@ -658,4 +690,13 @@ def test_each_governed_link_has_one_construction_site_and_its_probes() -> None:
         ]
         # A second site is a second path for this link: probe it, then name it.
         assert len(sites) == 1, f"{link}: {path} calls {constructor} {len(sites)} times"
-        assert set(names) <= probes, f"{link}: missing probes {set(names) - probes}"
+        missing = set(names) - probes.keys()
+        assert not missing, f"{link}: missing probes {missing}"
+        for probe in names:
+            calls = {
+                node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+                for node in ast.walk(probes[probe])
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute | ast.Name)
+            }
+            assert entry in calls, f"{link}: {probe} does not call {entry}"
