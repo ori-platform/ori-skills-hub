@@ -526,6 +526,21 @@ class HubRepository:
                 for skill, author, artifact, scan_job in result.all()
             ]
 
+    async def version_is_unlisted(self, *, name: str, version: str) -> bool:
+        """Whether exactly this version was listed and has been withdrawn."""
+
+        async with self._database.transaction() as session:
+            result = await session.scalars(
+                select(SkillVersionModel.id)
+                .where(
+                    SkillVersionModel.name == name,
+                    SkillVersionModel.version == version,
+                    SkillVersionModel.status == SkillStatus.UNLISTED.value,
+                )
+                .limit(1)
+            )
+            return result.first() is not None
+
     async def get_listed_skill(self, *, name: str, version: str) -> PublicSkillVersion:
         """The listed version of exactly this name and version, never trimmed."""
 

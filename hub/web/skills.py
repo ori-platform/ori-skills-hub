@@ -310,6 +310,23 @@ def create_skill_router(
             },
         )
 
+    async def digest(name: str, version: str) -> Response:
+        if not await repository.name_is_listed(name=name):
+            raise public_api.not_found()
+        try:
+            skill = await repository.get_listed_skill(name=name, version=version)
+        except RecordNotFoundError as exc:
+            if await repository.version_is_unlisted(name=name, version=version):
+                raise public_api.version_unlisted() from exc
+            raise public_api.version_unknown() from exc
+        return public_api.json_response(
+            signing_keys.sign_digest_statement(
+                name=skill.name,
+                version=skill.version,
+                artifact_sha256=skill.artifact_digest,
+            )
+        )
+
     async def public_read(request: Request) -> Response:
         raw_path = request.scope.get("raw_path")
         try:
@@ -325,6 +342,8 @@ def create_skill_router(
             if read.kind == "detail":
                 return await detail_page(read, read.name)
             assert read.version is not None
+            if read.kind == "digest":
+                return await digest(read.name, read.version)
             return await download(read.name, read.version)
         except public_api.Refusal as refusal:
             return public_api.refusal_response(refusal)

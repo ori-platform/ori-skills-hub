@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -27,9 +28,14 @@ from hub.db.session import Database
 from hub.integrations.scan import ScanResult
 from hub.security.author_identity import AuthorIdentityService
 from hub.security.hub_keys import HubSigningKeys
-from hub.security.signing import parse_detached_metadata_json, verify_artifact_signature
+from hub.security.signing import (
+    digest_statement_signing_input,
+    parse_detached_metadata_json,
+    verify_artifact_signature,
+)
 from hub.storage.objects import ContentAddressedStorage
 from hub.storage.tarball import TarballLimits
+from hub.web import public_api
 from hub.web.main import create_app
 from hub.web.skills import create_skill_router
 
@@ -1027,3 +1033,125 @@ def test_scan_status_route_takes_only_an_unescaped_target(fixture: Any) -> None:
         400,
         b'{"error":"bad_request","v":1}',
     )
+
+
+# --- the digest read ---------------------------------------------------------
+
+#: signing/v3 vectors-v3.json (ori-specs 51fe1c9), skill_digest case
+#: s1_accepted_ed25519_key_set_ed25519_set: the Hub artifact anchor's Ed25519
+#: seed, the statement it signs and the suite signing input.
+_V3_ANCHOR_SEED_HEX = "8d653f75a89ead3519fe0804ffca876f3da5b5a1c3a423f5895eab4ee9effe2b"
+_V3_ANCHOR_PUBLIC_B64 = "E3wU12G7uKEqLcyTs8APa3fWXDLOIdJ51C0Pv+mc4Kc="
+_V3_DIGEST_STATEMENT_JSON = (
+    '{"artifact_sha256":"sha256:36ca43ed4ad5fcb3e2f57195585555ad3d05e'
+    '9b62b1f72bde359ec38b7e90017","name":"generator-fuel-watch","sche'
+    'ma":"ori.skill_digest_statement.v1","signatures":["ed25519:Ed+1c'
+    "ejshIr7cOqDwQ2aTJgTTfesXKznjJNUh6lYXjewC9Y3+N9DwGTLNguaSQQdykk4d"
+    'KjEDWbJUn+4rgGSBA=="],"version":"1.4.0"}'
+)
+_V3_DIGEST_SIGNING_INPUT_B64 = (
+    "b3JpLnNpZ25hdHVyZV9zdWl0ZS52MQBlZDI1NTE5AG9yaS5za2lsbF9kaWdlc3Qu"
+    "djMAeyJhcnRpZmFjdF9zaGEyNTYiOiJzaGEyNTY6MzZjYTQzZWQ0YWQ1ZmNiM2Uy"
+    "ZjU3MTk1NTg1NTU1YWQzZDA1ZTliNjJiMWY3MmJkZTM1OWVjMzhiN2U5MDAxNyIs"
+    "Im5hbWUiOiJnZW5lcmF0b3ItZnVlbC13YXRjaCIsInNjaGVtYSI6Im9yaS5za2ls"
+    "bF9kaWdlc3Rfc3RhdGVtZW50LnYxIiwidmVyc2lvbiI6IjEuNC4wIn0="
+)
+
+
+def test_digest_statement_matches_the_signing_v3_vector() -> None:
+    seed_b64 = base64.b64encode(bytes.fromhex(_V3_ANCHOR_SEED_HEX)).decode()
+    keys = HubSigningKeys.from_base64_seeds(
+        manifest_seed_b64=seed_b64, artifact_seed_b64=seed_b64
+    )
+    assert keys.public_trust_anchors.artifact_public_key_b64 == _V3_ANCHOR_PUBLIC_B64
+    expected = json.loads(_V3_DIGEST_STATEMENT_JSON)
+
+    statement = keys.sign_digest_statement(
+        name=expected["name"],
+        version=expected["version"],
+        artifact_sha256=expected["artifact_sha256"],
+    )
+
+    assert public_api.body(statement) == _V3_DIGEST_STATEMENT_JSON.encode()
+    assert digest_statement_signing_input(statement, suite="ed25519") == (
+        base64.b64decode(_V3_DIGEST_SIGNING_INPUT_B64)
+    )
+
+
+def test_digest_read_statement_verifies(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+
+    response = client.get("/api/skills/energy/digest?version=1.0.0")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    statement = response.json()
+    assert response.content == public_api.body(statement)
+    assert len(response.content) <= 8192
+    assert set(statement) == {
+        "artifact_sha256",
+        "name",
+        "schema",
+        "signatures",
+        "version",
+    }
+    assert (statement["name"], statement["version"]) == ("energy", "1.0.0")
+    assert statement["schema"] == "ori.skill_digest_statement.v1"
+    download = client.get("/api/skills/energy/download?version=1.0.0").content
+    assert statement["artifact_sha256"] == (
+        "sha256:" + hashlib.sha256(download).hexdigest()
+    )
+    [signature] = statement["signatures"]
+    identifier, _, encoded = signature.partition(":")
+    assert identifier == "ed25519"
+    anchor = _signing_keys().public_trust_anchors.artifact_public_key_b64
+    Ed25519PublicKey.from_public_bytes(base64.b64decode(anchor)).verify(
+        base64.b64decode(encoded, validate=True),
+        digest_statement_signing_input(statement, suite="ed25519"),
+    )
+    # The digest read counts no download.
+    stored = _run(fixture.repository.get_skill(name="energy", version="1.0.0"))
+    assert stored.downloads == 1
+
+
+def test_digest_read_refusals_and_their_groups(fixture: Any) -> None:
+    client = TestClient(fixture.app())
+    _publish(client, fixture, "energy", "1.0.0")
+    _publish(client, fixture, "energy", "2.0.0")
+    _publish(client, fixture, "energy", "3.0.0", tier="C")  # held in review
+    _publish(client, fixture, "energy", "4.0.0", tier="C")
+    _transition(client, fixture, "energy", "4.0.0", "reject")
+    _transition(client, fixture, "energy", "2.0.0", "unlist")
+    _publish(client, fixture, "held", "1.0.0", tier="C")
+    _publish(client, fixture, "gone", "1.0.0")
+    _transition(client, fixture, "gone", "1.0.0", "unlist")
+
+    def answer(target: str) -> tuple[int, bytes, list[tuple[str, str]]]:
+        response = client.get(target)
+        return response.status_code, response.content, sorted(response.headers.items())
+
+    groups = {
+        (404, b'{"error":"not_found","v":1}'): [
+            f"/api/skills/{name}/digest?version=1.0.0"
+            for name in ("missing", "held", "gone")
+        ],
+        (404, b'{"error":"version_unknown","v":1}'): [
+            f"/api/skills/energy/digest?version={version}"
+            for version in ("3.0.0", "4.0.0", "9.0.0", "%201.0.0")
+        ],
+        (410, b'{"error":"version_unlisted","v":1}'): [
+            "/api/skills/energy/digest?version=2.0.0"
+        ],
+    }
+    for (status_code, content), targets in groups.items():
+        answers = {target: answer(target) for target in targets}
+        assert len(set(map(repr, answers.values()))) == 1, answers
+        assert next(iter(answers.values()))[:2] == (status_code, content)
+
+    for target in (
+        "/api/skills/energy/digest",
+        "/api/skills/energy/digest?version=",
+        "/api/skills/energy/digest?version=1.0.0&limit=1",
+        "/api/skills/missing/digest",
+    ):
+        assert client.get(target).json() == {"error": "bad_request", "v": 1}, target

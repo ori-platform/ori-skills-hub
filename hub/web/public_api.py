@@ -36,17 +36,19 @@ _UNRESERVED: Final = frozenset(
 _MAX_VERSION_CODE_POINTS: Final = 32
 _REFUSED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
 
-ReadKind = Literal["list", "detail", "download"]
+ReadKind = Literal["list", "detail", "download", "digest"]
 #: The query parameters each read names.
 _PARAMETERS: Final[dict[ReadKind, frozenset[bytes]]] = {
     "list": frozenset({b"limit", b"cursor"}),
     "detail": frozenset({b"limit", b"cursor"}),
     "download": frozenset({b"version"}),
+    "digest": frozenset({b"version"}),
 }
 _REQUIRED: Final[dict[ReadKind, frozenset[bytes]]] = {
     "list": frozenset(),
     "detail": frozenset(),
     "download": frozenset({b"version"}),
+    "digest": frozenset({b"version"}),
 }
 
 _LIST_CURSOR_TAG: Final = b"l:"
@@ -72,6 +74,14 @@ def bad_cursor() -> Refusal:
 
 def not_found() -> Refusal:
     return Refusal(404, "not_found")
+
+
+def version_unknown() -> Refusal:
+    return Refusal(404, "version_unknown")
+
+
+def version_unlisted() -> Refusal:
+    return Refusal(410, "version_unlisted")
 
 
 def unavailable() -> Refusal:
@@ -125,6 +135,8 @@ def parse_read(raw_path: bytes, raw_query: bytes) -> Read | None:
             kind = "detail"
         elif len(segments) == 2 and segments[1] == b"download":
             kind = "download"
+        elif len(segments) == 2 and segments[1] == b"digest":
+            kind = "digest"
         else:
             return None
         name = _name(segments[0])

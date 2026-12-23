@@ -27,6 +27,12 @@ ARTIFACT_DIGEST_PREFIX: Final = "sha256:"
 ARTIFACT_SIGNATURE_SCHEMA: Final = "ori.skill_artifact_signature.v1"
 BUNDLED_SENTINEL: Final = "bundled"
 MAX_DETACHED_METADATA_BYTES: Final = 4096
+#: signing/v3 *Digest statement*: its schema, and the skill_digest domain.
+SKILL_DIGEST_STATEMENT_SCHEMA: Final = "ori.skill_digest_statement.v1"
+_SUITE_DOMAIN: Final = b"ori.signature_suite.v1"
+_SKILL_DIGEST_DOMAIN: Final = b"ori.skill_digest.v3"
+#: signing/v3 *Migration* S1: the signer produces an Ed25519 component alone.
+_DIGEST_SUITE: Final = "ed25519"
 SIGNING_VECTOR_SHA256: Final = (
     "13832babac98468ddd368aafd04c5140bba771f568500c50d4bac60c8588fddc"
 )
@@ -204,6 +210,40 @@ def _sign_artifact(
         ),
         "schema": ARTIFACT_SIGNATURE_SCHEMA,
         "signature": _wire_signature(private_key.sign(artifact_bytes)),
+    }
+
+
+def digest_statement_signing_input(
+    statement: Mapping[str, object], *, suite: str
+) -> bytes:
+    """signature-suite/v1's signing input over a skill_digest message.
+
+    The message is ``ori.skill_digest.v3``, a NUL byte, then the statement
+    with ``signatures`` removed, canonicalised as a manifest.
+    """
+
+    unsigned = {key: value for key, value in statement.items() if key != "signatures"}
+    canonical = json.dumps(
+        unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return b"\0".join(
+        (_SUITE_DOMAIN, suite.encode("ascii"), _SKILL_DIGEST_DOMAIN, canonical)
+    )
+
+
+def _sign_digest_statement(
+    *, name: str, version: str, artifact_sha256: str, private_key: Ed25519PrivateKey
+) -> dict[str, object]:
+    statement: dict[str, object] = {
+        "artifact_sha256": artifact_sha256,
+        "name": name,
+        "schema": SKILL_DIGEST_STATEMENT_SCHEMA,
+        "version": version,
+    }
+    signing_input = digest_statement_signing_input(statement, suite=_DIGEST_SUITE)
+    return {
+        **statement,
+        "signatures": [_wire_signature(private_key.sign(signing_input))],
     }
 
 
