@@ -41,7 +41,7 @@ from hub.web.admin import create_admin_router
 from hub.web.authors import create_author_router
 from hub.web.skills import create_skill_router
 
-_SKILL_PACKAGE_CONTRACT_VERSION = "v1"
+_SKILL_PACKAGE_CONTRACT_VERSION = "v2"
 _SIGNING_CONTRACT_VERSION = "v1"
 _LOGGER = logging.getLogger(__name__)
 

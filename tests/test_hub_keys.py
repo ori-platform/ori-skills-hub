@@ -437,7 +437,7 @@ def test_health_exposes_only_profile_public_anchors() -> None:
 
     assert payload["signing_trust_anchors"] == keys.public_trust_anchors.as_dict()
     assert payload["contract_compatibility"] == {
-        "skill_package": {"version": "v1"},
+        "skill_package": {"version": "v2"},
         "signing": {
             "version": "v1",
             "artifact_signature_schema": "ori.skill_artifact_signature.v1",
@@ -472,7 +472,7 @@ def test_health_route_exposes_only_profile_public_anchors() -> None:
         "artifact_public_key_b64": (keys.public_trust_anchors.artifact_public_key_b64),
     }
     assert response.json()["contract_compatibility"]["skill_package"] == {
-        "version": "v1"
+        "version": "v2"
     }
     assert _SEED_ONE not in response.text
     assert _SEED_TWO not in response.text
