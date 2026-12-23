@@ -19,6 +19,7 @@ from hub.core.errors import (
     PublishAuthorMismatchError,
     PublishConflictError,
     PublishReplayError,
+    SkillValidationError,
 )
 from hub.core.models import PublishResult, ScanJobState, ScannerVerdict, SkillStatus
 from hub.core.review import publish_decision
@@ -117,6 +118,11 @@ async def publish_skill(
     verify_artifact_signature(upload_bytes, author_metadata, actor.public_key_b64)
 
     document = extract_skill_yaml(upload_bytes, limits=tarball_limits)
+    if document.carries_hooks:
+        raise SkillValidationError(
+            "a community package may not carry hooks.py: the runtime refuses it, "
+            "because its triggers would run without the hooks they were written for"
+        )
     manifest = document.mapping
     validation = validate_skill_metadata(manifest)
     if validation.author != actor.display_handle:

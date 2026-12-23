@@ -9,7 +9,7 @@ import io
 import tarfile
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -520,8 +520,90 @@ def test_deeply_nested_yaml_uses_typed_error() -> None:
         _regular("skill.yaml", ("\n".join(lines) + "\n").encode()),
     )
 
-    with pytest.raises(TarballFormatError):
+    with pytest.raises(TarballLimitError, match="nests deeper than 32 levels"):
         extract_skill_yaml(archive_bytes)
+
+
+def _nested(depth: int) -> bytes:
+    # The root mapping is level 1, and each nested key adds one.
+    lines = [f"{'  ' * level}k{level}:" for level in range(depth - 2)]
+    lines.append(f"{'  ' * (depth - 2)}leaf: end")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def test_yaml_nesting_is_bounded_at_32_levels() -> None:
+    extract_skill_yaml(_tarball(_regular("skill.yaml", _nested(32))))
+    with pytest.raises(TarballLimitError, match="nests deeper than 32 levels"):
+        extract_skill_yaml(_tarball(_regular("skill.yaml", _nested(33))))
+
+
+def _sequence(entries: int) -> bytes:
+    return _SKILL_YAML + b"items:\n" + b"".join(b"  - 1\n" for _ in range(entries))
+
+
+def _mapping(keys: int) -> bytes:
+    return (
+        _SKILL_YAML
+        + b"wide:\n"
+        + b"".join(f"  k{index}: 1\n".encode() for index in range(keys))
+    )
+
+
+@pytest.mark.parametrize(
+    ("build", "kind"), [(_sequence, "a sequence"), (_mapping, "a mapping")]
+)
+def test_yaml_collections_are_bounded_at_1000_entries(build: Any, kind: str) -> None:
+    extract_skill_yaml(_tarball(_regular("skill.yaml", build(1000))))
+    with pytest.raises(TarballLimitError, match=f"has {kind} with more than 1000"):
+        extract_skill_yaml(_tarball(_regular("skill.yaml", build(1001))))
+
+
+def _nodes(total: int) -> bytes:
+    # The root mapping, the key "root" and its value are 3 nodes; each list is
+    # its key, the sequence and its entries.
+    lists = [998] * 19 + [total - 3 - 19 * 1000 - 2]
+    body = b"".join(
+        f"l{index}:\n".encode() + b"".join(b"  - 1\n" for _ in range(entries))
+        for index, entries in enumerate(lists)
+    )
+    return b"root: 1\n" + body
+
+
+def test_yaml_nodes_are_bounded_at_20000() -> None:
+    extract_skill_yaml(_tarball(_regular("skill.yaml", _nodes(20_000))))
+    with pytest.raises(TarballLimitError, match="more than 20000 nodes"):
+        extract_skill_yaml(_tarball(_regular("skill.yaml", _nodes(20_001))))
+
+
+@pytest.mark.parametrize(
+    ("hooks_member", "carries"),
+    [
+        ("hooks.py", True),
+        ("HOOKS.PY", True),
+        ("lib/hooks.py", False),
+        ("hooks.pyc", False),
+    ],
+)
+def test_the_manifest_records_a_root_hooks_file(
+    hooks_member: str, carries: bool
+) -> None:
+    members: list[tuple[tarfile.TarInfo, bytes | None]] = [
+        _regular(hooks_member, b"VALUE = 1\n")
+    ]
+    if "/" in hooks_member:
+        members.insert(0, _directory(hooks_member.split("/")[0]))
+    document = extract_skill_yaml(_valid_tarball(extra_members=tuple(members)))
+    assert document.carries_hooks is carries
+
+
+def test_a_one_directory_deep_package_records_its_hooks_file() -> None:
+    document = extract_skill_yaml(
+        _valid_tarball(
+            manifest_path="pkg/skill.yaml",
+            extra_members=(_directory("pkg"), _regular("pkg/hooks.py", b"V = 1\n")),
+        )
+    )
+    assert document.carries_hooks is True
 
 
 @pytest.mark.parametrize(
