@@ -18,8 +18,10 @@ from hub.db import Database
 # compared by what they enforce, not by their CREATE TABLE text, which differs
 # in column order, constraint order, where a CHECK is written and the
 # parenthesisation of defaults: each column (name, type, NOT NULL, primary key
-# position, collation), each foreign key, each UNIQUE constraint, each CHECK
-# expression and the table options after the column list. Constraint names are
+# position, collation, ON CONFLICT, AUTOINCREMENT), each foreign key and its
+# REFERENCES clause with its deferrability, each UNIQUE and PRIMARY KEY
+# constraint with its clauses, each CHECK expression and the table options
+# after the column list. Constraint names are
 # not compared; they change no enforcement. Column defaults are compared apart,
 # because some differ today.
 _KINDS = ("trigger", "table", "index")
@@ -100,9 +102,14 @@ def _checks(sql: str) -> list[str]:
     return sorted(found)
 
 
-def _columns_and_options(sql: str) -> tuple[dict[str, str | None], str]:
-    """Each column's collation, by column name, and the table options after
-    the column list, normalised."""
+def _columns_and_options(
+    sql: str,
+) -> tuple[dict[str, tuple[str | None, list[str]]], list[str], str]:
+    """From a CREATE TABLE statement: each column's collation and its ON
+    CONFLICT and AUTOINCREMENT clauses, by column name; each REFERENCES clause
+    and each table-level UNIQUE or PRIMARY KEY, normalised without its
+    constraint name, which carry deferrability and conflict clauses that no
+    PRAGMA reports; and the table options after the column list."""
 
     outside = _outside_quotes(sql)
     start = next(i for i, char in enumerate(sql) if char == "(" and outside[i]) + 1
@@ -120,9 +127,19 @@ def _columns_and_options(sql: str) -> tuple[dict[str, str | None], str]:
             parts.append(sql[part_start:index])
             part_start = index + 1
     parts.append(sql[part_start:end])
-    collations: dict[str, str | None] = {}
+    columns: dict[str, tuple[str | None, list[str]]] = {}
+    constraints: list[str] = []
     for part in parts:
         definition = part.strip()
+        clause = re.sub(
+            r'^CONSTRAINT\s+(\[[^\]]*\]|"(?:[^"]|"")*"|`[^`]*`|\S+)\s+',
+            "",
+            _normalise(definition).upper(),
+        )
+        if re.match(r"(UNIQUE|PRIMARY\s+KEY|FOREIGN\s+KEY)\b", clause):
+            constraints.append(clause)
+        elif references := re.search(r"\bREFERENCES\b.*", clause):
+            constraints.append(references.group(0))
         if re.match(
             r"(CONSTRAINT|CHECK|UNIQUE|PRIMARY|FOREIGN)\b", definition, re.IGNORECASE
         ):
@@ -137,10 +154,11 @@ def _columns_and_options(sql: str) -> tuple[dict[str, str | None], str]:
             definition,
             re.IGNORECASE,
         )
-        collations[name] = (
-            collation.group(1).strip('[]"`').upper() if collation else None
+        columns[name] = (
+            collation.group(1).strip('[]"`').upper() if collation else None,
+            re.findall(r"\bON\s+CONFLICT\s+\w+|\bAUTOINCREMENT\b", clause),
         )
-    return collations, _normalise(sql[end + 1 :]).upper()
+    return columns, sorted(constraints), _normalise(sql[end + 1 :]).upper()
 
 
 def _default(value: str | None) -> str | None:
@@ -185,14 +203,14 @@ def _objects(
                     for index in connection.execute(f'PRAGMA index_list("{name}")')
                     if index[3] == "u"
                 ]
-                collations, options = _columns_and_options(sql)
-                assert set(collations) == {c[1] for c in columns}, name
+                clauses, constraints, options = _columns_and_options(sql)
+                assert set(clauses) == {c[1] for c in columns}, name
                 for column in columns:
                     defaults[(name, column[1])] = _default(column[4])
                 found[kind][name] = repr(
                     (
                         sorted(
-                            (c[1], c[2].upper(), c[3], c[5], collations[c[1]])
+                            (c[1], c[2].upper(), c[3], c[5], clauses[c[1]])
                             for c in columns
                         ),
                         # (table, from, to, on update, on delete, match), by
@@ -200,6 +218,7 @@ def _objects(
                         sorted(tuple(key[1:]) for key in foreign_keys),
                         sorted(unique),
                         _checks(sql),
+                        constraints,
                         options,
                     )
                 )
