@@ -1738,6 +1738,7 @@ def test_author_token_cannot_authorize_admin_and_dependency_returns_context(
         ("a\u200bb", False),
         ("a\u2028b", False),
         ("a\u2029b", False),
+        ("a\ud800b", False),
     ],
 )
 def test_registration_admits_only_handles_a_manifest_author_can_carry(
