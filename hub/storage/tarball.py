@@ -472,8 +472,15 @@ def _inspect_tarball(
         )
     manifest = manifests[0]
     package_root = manifest.path.rpartition("/")[0]
-    hooks_path = f"{package_root}/{_HOOKS_NAME}" if package_root else _HOOKS_NAME
-    if any(member.name.casefold() == hooks_path.casefold() for member in members):
+    hooks_path = (
+        f"{package_root}/{_HOOKS_NAME}" if package_root else _HOOKS_NAME
+    ).casefold()
+    # A member under hooks.py makes it a directory, which the runtime refuses too.
+    if any(
+        member.name.casefold() == hooks_path
+        or member.name.casefold().startswith(f"{hooks_path}/")
+        for member in members
+    ):
         manifest = SkillYamlDocument(
             path=manifest.path, mapping=manifest.mapping, carries_hooks=True
         )

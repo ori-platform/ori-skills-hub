@@ -582,6 +582,8 @@ def test_yaml_nodes_are_bounded_at_20000() -> None:
         ("HOOKS.PY", True),
         ("lib/hooks.py", False),
         ("hooks.pyc", False),
+        ("hooks.py/x.txt", True),
+        ("hooks.pyx/x.txt", False),
     ],
 )
 def test_the_manifest_records_a_root_hooks_file(
@@ -590,8 +592,8 @@ def test_the_manifest_records_a_root_hooks_file(
     members: list[tuple[tarfile.TarInfo, bytes | None]] = [
         _regular(hooks_member, b"VALUE = 1\n")
     ]
-    if "/" in hooks_member:
-        members.insert(0, _directory(hooks_member.split("/")[0]))
+    if hooks_member.startswith("lib/"):
+        members.insert(0, _directory("lib"))
     document = extract_skill_yaml(_valid_tarball(extra_members=tuple(members)))
     assert document.carries_hooks is carries
 
