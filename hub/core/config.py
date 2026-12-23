@@ -10,6 +10,7 @@ from os import environ
 from pathlib import Path
 
 from hub.core.errors import ConfigError
+from hub.core.read_limit import DEFAULT_MAX_CLIENTS, DEFAULT_READS_PER_WINDOW
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,8 @@ class HubConfig:
     scan_initial_backoff_seconds: int
     scan_max_backoff_seconds: int
     scan_jitter_seconds: int
+    public_reads_per_minute: int
+    public_read_max_clients: int
 
 
 def _boolean_env(name: str, *, default: bool) -> bool:
@@ -128,6 +131,16 @@ def load_from_env() -> HubConfig:
         raise ConfigError("HUB_SCAN_MAX_BACKOFF_SECONDS must not exceed 3600")
     if not 0 <= scan_jitter_seconds <= scan_max_backoff_seconds:
         raise ConfigError("HUB_SCAN_JITTER_SECONDS is outside the backoff bounds")
+    public_reads_per_minute = _integer_env(
+        "HUB_PUBLIC_READS_PER_MINUTE", default=DEFAULT_READS_PER_WINDOW
+    )
+    if not 1 <= public_reads_per_minute <= 100_000:
+        raise ConfigError("HUB_PUBLIC_READS_PER_MINUTE must be between 1 and 100000")
+    public_read_max_clients = _integer_env(
+        "HUB_PUBLIC_READ_MAX_CLIENTS", default=DEFAULT_MAX_CLIENTS
+    )
+    if not 1 <= public_read_max_clients <= 1_000_000:
+        raise ConfigError("HUB_PUBLIC_READ_MAX_CLIENTS must be between 1 and 1000000")
     return HubConfig(
         env=environ.get("HUB_ENV", "development"),
         database_url=environ.get(
@@ -150,6 +163,8 @@ def load_from_env() -> HubConfig:
         scan_initial_backoff_seconds=scan_initial_backoff_seconds,
         scan_max_backoff_seconds=scan_max_backoff_seconds,
         scan_jitter_seconds=scan_jitter_seconds,
+        public_reads_per_minute=public_reads_per_minute,
+        public_read_max_clients=public_read_max_clients,
     )
 
 

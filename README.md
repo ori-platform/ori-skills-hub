@@ -276,6 +276,13 @@ anchor before extracting the archive. The Hub verifies the stored
 content-addressed object before incrementing its download counter; unavailable
 or corrupted artifacts return `503` without incrementing the counter.
 
+Each client, by its peer address, may make `HUB_PUBLIC_READS_PER_MINUTE`
+public reads (default 300) in a fixed 60-second window; past that it is
+answered `429 rate_limited` with `Retry-After`. The Hub tracks at most
+`HUB_PUBLIC_READ_MAX_CLIENTS` clients (default 10,000); while every tracked
+window is still open, a new client is answered `503 unavailable` with
+`Retry-After`. The windows are counted in each Hub process on its own.
+
 ## Hub Signing Keys
 
 The Hub uses distinct APIs for the two signing profiles in

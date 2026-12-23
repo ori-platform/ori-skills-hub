@@ -32,6 +32,8 @@ def test_load_from_env_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.scan_lease_seconds == 30
     assert cfg.scan_max_attempts == 20
     assert cfg.scan_max_age_seconds == 86_400
+    assert cfg.public_reads_per_minute == 300
+    assert cfg.public_read_max_clients == 10_000
     assert cfg.admin_api_key not in repr(cfg)
 
 
@@ -50,6 +52,10 @@ def test_load_from_env_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         ("HUB_SCAN_INITIAL_BACKOFF_SECONDS", "301"),
         ("HUB_SCAN_MAX_BACKOFF_SECONDS", "0"),
         ("HUB_SCAN_JITTER_SECONDS", "301"),
+        ("HUB_PUBLIC_READS_PER_MINUTE", "0"),
+        ("HUB_PUBLIC_READS_PER_MINUTE", "100001"),
+        ("HUB_PUBLIC_READ_MAX_CLIENTS", "0"),
+        ("HUB_PUBLIC_READ_MAX_CLIENTS", "1000001"),
     ],
 )
 def test_load_from_env_rejects_invalid_author_identity_config(

@@ -32,6 +32,13 @@ from hub.core.errors import (
 )
 from hub.core.models import PublishResult
 from hub.core.publish import Scanner, publish_skill
+from hub.core.read_limit import (
+    DEFAULT_MAX_CLIENTS,
+    DEFAULT_READS_PER_WINDOW,
+    DEFAULT_WINDOW_SECONDS,
+    ReadLimiter,
+    Refused,
+)
 from hub.db.errors import (
     InvalidStateTransitionError,
     PersistenceConflictError,
@@ -197,8 +204,15 @@ def create_skill_router(
     scanner: Scanner,
     scan_repository: ScanRepository | None = None,
     tarball_limits: TarballLimits = DEFAULT_TARBALL_LIMITS,
+    read_limiter: ReadLimiter | None = None,
 ) -> APIRouter:
     """Build publish routes around explicit trusted server components."""
+
+    limiter = read_limiter or ReadLimiter(
+        reads_per_window=DEFAULT_READS_PER_WINDOW,
+        window_seconds=DEFAULT_WINDOW_SECONDS,
+        max_clients=DEFAULT_MAX_CLIENTS,
+    )
 
     router = APIRouter(prefix="/api/skills", tags=["skills"])
     require_author = author_authentication_dependency(author_identity_service)
@@ -330,6 +344,18 @@ def create_skill_router(
     async def public_read(request: Request) -> Response:
         raw_path = request.scope.get("raw_path")
         try:
+            # 429 and 503 may answer any read, outside the refusal order.
+            if request.client is None:
+                raise public_api.unavailable()
+            decision = limiter.admit(request.client.host)
+            if isinstance(decision, Refused):
+                if decision.error == "rate_limited":
+                    raise public_api.rate_limited(
+                        retry_after_seconds=decision.retry_after_seconds
+                    )
+                raise public_api.unavailable(
+                    retry_after_seconds=decision.retry_after_seconds
+                )
             if not isinstance(raw_path, bytes):
                 # A server that does not pass the target's bytes cannot be judged.
                 raise public_api.unavailable()

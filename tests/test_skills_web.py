@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from hub.core.read_limit import ReadLimiter
 from hub.db.repository import HubRepository
 from hub.db.scans import ScanRepository
 from hub.db.session import Database
@@ -140,7 +141,7 @@ class _Fixture:
         self.upload = _tarball()
         self.metadata_json = json.dumps(_signing_keys().sign_artifact(self.upload))
 
-    def app(self) -> Any:
+    def app(self, *, read_limiter: ReadLimiter | None = None) -> Any:
         return create_app(
             author_identity_service=self.identity_service,
             admin_api_key=_ADMIN_API_KEY,
@@ -148,6 +149,7 @@ class _Fixture:
             artifact_storage=self.storage,
             hub_signing_keys=_signing_keys(),
             scanner=_CleanScanner(),
+            read_limiter=read_limiter,
         )
 
     def headers(self, *, idempotency_key: str = "publish-1") -> dict[str, str]:
@@ -1155,3 +1157,45 @@ def test_digest_read_refusals_and_their_groups(fixture: Any) -> None:
         "/api/skills/missing/digest",
     ):
         assert client.get(target).json() == {"error": "bad_request", "v": 1}, target
+
+
+def test_public_reads_answer_429_past_a_clients_budget(fixture: Any) -> None:
+    client = TestClient(
+        fixture.app(
+            read_limiter=ReadLimiter(
+                reads_per_window=2, window_seconds=60, max_clients=10
+            )
+        )
+    )
+    assert client.get("/api/skills").status_code == 200
+    # A refused read counts against the budget like any other.
+    assert client.get("/api/skills/bad!").status_code == 400
+    for path in ("/api/skills", "/api/skills/bad!", f"/api/skills/{'x' * 65}"):
+        response = client.get(path)
+        assert (response.status_code, response.content) == (
+            429,
+            b'{"error":"rate_limited","v":1}',
+        ), path
+        assert response.headers["Retry-After"].isdigit()
+        assert 1 <= int(response.headers["Retry-After"]) <= 60
+    # Only public reads are counted: publishing is not refused.
+    _publish(client, fixture, "energy", "1.0.0")
+
+
+def test_public_reads_answer_503_when_no_client_can_be_tracked(
+    fixture: Any,
+) -> None:
+    app = fixture.app(
+        read_limiter=ReadLimiter(reads_per_window=5, window_seconds=60, max_clients=1)
+    )
+    first = TestClient(app, client=("192.0.2.1", 50000))
+    second = TestClient(app, client=("192.0.2.2", 50000))
+    assert first.get("/api/skills").status_code == 200
+    response = second.get("/api/skills")
+    assert (response.status_code, response.content) == (
+        503,
+        b'{"error":"unavailable","v":1}',
+    )
+    assert response.headers["Retry-After"].isdigit()
+    # The tracked client keeps its own budget.
+    assert first.get("/api/skills").status_code == 200
