@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import io
 import json
+import re
 import tarfile
 from collections.abc import Coroutine
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import hub.core.validation as validation
 from hub.core.read_limit import ReadLimiter
 from hub.db.repository import HubRepository
 from hub.db.scans import ScanRepository
@@ -1009,14 +1011,46 @@ def test_name_and_version_are_matched_exactly(fixture: Any) -> None:
         ), target
 
 
-def test_reads_show_only_names_and_versions_in_v1_forms(fixture: Any) -> None:
-    # Publication admits names and versions skills-hub-api/v1 cannot carry; no
-    # v1 read can fetch them, so the list and the detail do not show them.
+_OUTSIDE_V1_NAMES = ("café", "a b", "a\x00 b", "x" * 70)
+_OUTSIDE_V1_VERSIONS = ("1.0\u200b", "v" * 40)
+
+
+def test_publication_refuses_names_and_versions_outside_v1_forms(
+    fixture: Any,
+) -> None:
     client = TestClient(fixture.app())
-    for name in ("alpha", "café", "a b", "a\x00 b", "x" * 70, "beta", "a-b_c.d"):
-        _publish(client, fixture, name, "1.0.0")
-    for version in ("1.0.0", "1.0\u200b", "v" * 40, "2.0.0"):
-        _publish(client, fixture, "zz", version)
+    for name, version in [(n, "1.0.0") for n in _OUTSIDE_V1_NAMES] + [
+        ("zz", v) for v in _OUTSIDE_V1_VERSIONS
+    ]:
+        upload = _tarball(_manifest(name, version))
+        headers = fixture.headers(idempotency_key=f"refused-{len(name)}-{len(version)}")
+        headers["X-Author-Artifact-Metadata"] = json.dumps(
+            _signing_keys().sign_artifact(upload)
+        )
+        response = client.post("/api/skills", content=upload, headers=headers)
+        assert response.status_code == 422, (name, version, response.text)
+
+
+def test_reads_show_only_names_and_versions_in_v1_forms(
+    fixture: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Rows stored before publication bounded identity fields can hold names and
+    # versions skills-hub-api/v1 cannot carry; no v1 read can fetch them, so the
+    # list and the detail do not show them.
+    client = TestClient(fixture.app())
+    with monkeypatch.context() as earlier:
+        earlier.setattr(
+            validation,
+            "_require_identity",
+            lambda value, field, _: validation._require_string(
+                value, field, identifier=True
+            ),
+        )
+        earlier.setattr(validation, "_SKILL_NAME_RE", re.compile(r".*", re.DOTALL))
+        for name in ("alpha", *_OUTSIDE_V1_NAMES, "beta", "a-b_c.d"):
+            _publish(client, fixture, name, "1.0.0")
+        for version in ("1.0.0", *_OUTSIDE_V1_VERSIONS, "2.0.0"):
+            _publish(client, fixture, "zz", version)
 
     names = [{"name": n} for n in ("a-b_c.d", "alpha", "beta", "zz")]
     for limit in (1, 2, 3, 100):

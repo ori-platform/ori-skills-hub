@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, cast
@@ -48,6 +49,29 @@ _TRIGGER_KEYS: Final = frozenset(
     }
 )
 _ACTION_KEYS: Final = frozenset({"name", "tier"})
+
+# Identity fields, as skills-package/v2 bounds them: they name the skill in
+# action records and operator messages.
+_SKILL_NAME_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_MAX_NAME_CHARS: Final = 64
+_MAX_AUTHOR_CHARS: Final = 128
+_MAX_VERSION_CHARS: Final = 32
+_UNSAFE_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
+
+# Workload budgets, as skills-package/v2 states them.
+_MAX_TRIGGERS: Final = 64
+_MAX_SENSORS: Final = 32
+_MAX_SUBSCRIPTIONS: Final = 256
+_MAX_ACTIONS_AVAILABLE: Final = 64
+_MAX_ACTIONS_PER_TRIGGER: Final = 16
+_MAX_DEFAULT_REFERENCES: Final = 256
+_MAX_PROMPTS: Final = 64
+_MAX_CONFIG_ENTRIES: Final = 256
+
+# Names the rule engine gives the sensor reading; a skill's config may not use them.
+_RESERVED_CONFIG_NAMES: Final = frozenset(
+    {"value", "sensor_id", "sensor_type", "unit", "quality"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +155,24 @@ def _require_int(value: object, field: str) -> int:
     return value
 
 
+def _require_at_most(count: int, limit: int, what: str) -> None:
+    if count > limit:
+        raise _invalid(f"{what} is {count}, above the limit of {limit}")
+
+
+def _require_identity(value: object, field: str, max_chars: int) -> str:
+    text = _require_string(value, field, identifier=True)
+    if len(text) > max_chars:
+        raise _invalid(f"{field} must be at most {max_chars} characters")
+    for character in text:
+        if unicodedata.category(character) in _UNSAFE_CATEGORIES:
+            raise _invalid(
+                f"{field} contains U+{ord(character):04X}, which identity fields "
+                "may not carry"
+            )
+    return text
+
+
 def _validate_json_value(
     value: object,
     field: str,
@@ -191,9 +233,11 @@ def _require_action_tier(value: object, field: str) -> ActionTier:
     return cast(ActionTier, tier)
 
 
-def _parse_sensors(value: object) -> None:
+def _parse_sensors(value: object) -> int:
+    sensors = _require_array(value, "sensors_required")
+    _require_at_most(len(sensors), _MAX_SENSORS, "the number of sensors_required")
     seen_sensor_types: set[str] = set()
-    for index, item in enumerate(_require_array(value, "sensors_required")):
+    for index, item in enumerate(sensors):
         field = f"sensors_required[{index}]"
         sensor = _require_mapping(item, field)
         sensor_type = _require_string(
@@ -207,10 +251,12 @@ def _parse_sensors(value: object) -> None:
         # null is not a value: a present member is typed, whatever it holds.
         if "protocol" in sensor:
             _require_string(sensor["protocol"], f"{field}.protocol", identifier=True)
+    return len(sensors)
 
 
 def _parse_triggers(value: object) -> tuple[_TriggerPolicy, ...]:
     raw_triggers = _require_array(value, "triggers", non_empty=True)
+    _require_at_most(len(raw_triggers), _MAX_TRIGGERS, "the number of triggers")
     triggers: list[_TriggerPolicy] = []
     seen_names: set[str] = set()
 
@@ -342,6 +388,9 @@ def _parse_actions(
         "actions.available",
         non_empty=True,
     )
+    _require_at_most(
+        len(raw_available), _MAX_ACTIONS_AVAILABLE, "the number of actions.available"
+    )
     action_tiers: dict[str, ActionTier] = {}
 
     for index, item in enumerate(raw_available):
@@ -384,9 +433,19 @@ def _parse_actions(
             "actions.defaults contains unknown trigger(s): " + ", ".join(extra_defaults)
         )
 
+    default_references = 0
     for trigger in triggers:
         field = f"actions.defaults.{trigger.name}"
         raw_action_names = _require_array(defaults[trigger.name], field, non_empty=True)
+        _require_at_most(
+            len(raw_action_names), _MAX_ACTIONS_PER_TRIGGER, f"the length of {field}"
+        )
+        default_references += len(raw_action_names)
+        _require_at_most(
+            default_references,
+            _MAX_DEFAULT_REFERENCES,
+            "the number of default action references",
+        )
         default_action_names: list[str] = []
         seen_default_actions: set[str] = set()
         for index, raw_action_name in enumerate(raw_action_names):
@@ -443,6 +502,7 @@ def _parse_actions(
 
 def _parse_prompts(value: object, trigger_names: set[str]) -> None:
     prompts = _require_mapping(value, "prompts")
+    _require_at_most(len(prompts), _MAX_PROMPTS, "the number of prompts")
     for prompt_name, raw_template in prompts.items():
         template = _require_string(
             raw_template,
@@ -468,19 +528,37 @@ def validate_skill_metadata(skill_yaml: object) -> SkillValidationResult:
 
     root = _require_mapping(skill_yaml, "skill")
     _validate_json_value(root, "skill", ancestors=set())
-    name = _require_string(root.get("name"), "name", identifier=True)
-    version = _require_string(root.get("version"), "version", identifier=True)
-    author = _require_string(root.get("author"), "author", identifier=True)
+    name = _require_identity(root.get("name"), "name", _MAX_NAME_CHARS)
+    if not _SKILL_NAME_RE.fullmatch(name):
+        raise _invalid(
+            "name must start with a letter or digit and use only letters, digits, "
+            "dot, underscore and hyphen"
+        )
+    version = _require_identity(root.get("version"), "version", _MAX_VERSION_CHARS)
+    author = _require_identity(root.get("author"), "author", _MAX_AUTHOR_CHARS)
 
     if "signature" in root:
         _require_string(root["signature"], "signature", identifier=True)
 
-    _parse_sensors(root.get("sensors_required", []))
+    sensor_count = _parse_sensors(root.get("sensors_required", []))
     triggers = _parse_triggers(root.get("triggers"))
+    # One handler per trigger and sensor. A skill with no sensor subscribes once
+    # per trigger, which the trigger budget already bounds below this one.
+    _require_at_most(
+        len(triggers) * sensor_count,
+        _MAX_SUBSCRIPTIONS,
+        "the number of trigger and sensor subscriptions",
+    )
     action_names, action_tiers = _parse_actions(root.get("actions"), triggers)
     trigger_names = tuple(trigger.name for trigger in triggers)
     _parse_prompts(root.get("prompts", {}), set(trigger_names))
-    _require_mapping(root.get("config", {}), "config")
+    config = _require_mapping(root.get("config", {}), "config")
+    _require_at_most(len(config), _MAX_CONFIG_ENTRIES, "the number of config entries")
+    reserved = sorted(_RESERVED_CONFIG_NAMES.intersection(config))
+    if reserved:
+        raise _invalid(
+            f"config uses {', '.join(reserved)}, reserved for the sensor reading"
+        )
     if "config_schema" in root:
         _require_mapping(root["config_schema"], "config_schema")
 

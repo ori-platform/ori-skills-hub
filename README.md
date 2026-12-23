@@ -384,6 +384,15 @@ Physical Tier B actions require approval or post-action policy, never both;
 defaults must use the built-in dashboard log or resolve to declared Tier A
 actions.
 
+Identity fields are bounded: `name` to 64 characters in the form
+`[A-Za-z0-9][A-Za-z0-9._-]*`, `author` to 128 and `version` to 32, and none may
+carry a control or format character (including U+202E), a line or paragraph
+separator, or a surrogate. Workload budgets cap a skill at 64 triggers, 32
+sensors, 256 trigger-and-sensor subscriptions, 64 declared actions, 16 default
+actions per trigger and 256 in all, 64 prompts and 256 config entries. `config`
+may not use `value`, `sensor_id`, `sensor_type`, `unit` or `quality`, the names
+of the sensor reading.
+
 Review classification consumes the same validated result. Malformed metadata is
 rejected instead of being classified for automatic listing, and any valid
 trigger or declared action carrying Tier C authority requires manual review.
