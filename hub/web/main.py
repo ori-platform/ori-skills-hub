@@ -256,6 +256,7 @@ def create_configured_app() -> Any:
             reads_per_window=config.public_reads_per_minute,
             window_seconds=DEFAULT_WINDOW_SECONDS,
             max_clients=config.public_read_max_clients,
+            max_concurrent=config.public_read_max_concurrent,
         ),
         lifespan=lifespan,
     )

@@ -21,6 +21,7 @@ from hub.security.transport import server_context
 
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 8443
+MAX_HEADER_BYTES = 16_384
 
 
 def build_config(*, host: str, port: int) -> uvicorn.Config:
@@ -40,6 +41,14 @@ def build_config(*, host: str, port: int) -> uvicorn.Config:
         host=host,
         port=port,
         ssl_context_factory=context_factory,
+        # skills-hub-api/v1 Bounds. The Hub terminates TLS itself and has no
+        # proxy, so a client is its socket's peer address, never a forwarded
+        # header. h11 holds a request's header block to MAX_HEADER_BYTES,
+        # which also bounds the header count; it is pinned so that installing
+        # another HTTP parser cannot drop the bound.
+        proxy_headers=False,
+        http="h11",
+        h11_max_incomplete_event_size=MAX_HEADER_BYTES,
     )
 
 

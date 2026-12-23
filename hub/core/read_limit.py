@@ -14,8 +14,11 @@ The table of windows holds at most ``max_clients`` entries. When it is full of
 windows that have not ended, a client without one is answered 503 rather than
 admitted, so a flood of addresses cannot grow memory without bound.
 
-The windows live in one process. Each process the Hub runs counts on its own,
-so a client may make ``reads_per_window`` reads in each.
+At most ``max_concurrent`` public reads are answered at once; a read past that
+is answered 503, after its client's window has counted it.
+
+The windows and the count live in one process. Each process the Hub runs
+counts on its own, so a client may make ``reads_per_window`` reads in each.
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ Decision = Admitted | Refused
 DEFAULT_READS_PER_WINDOW = 300
 DEFAULT_WINDOW_SECONDS = 60
 DEFAULT_MAX_CLIENTS = 10_000
+DEFAULT_MAX_CONCURRENT = 64
 
 
 def client_key(host: str) -> str:
@@ -78,10 +82,13 @@ class ReadLimiter:
         reads_per_window: int,
         window_seconds: int,
         max_clients: int,
+        max_concurrent: int = DEFAULT_MAX_CONCURRENT,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if reads_per_window < 1 or window_seconds < 1 or max_clients < 1:
+        if min(reads_per_window, window_seconds, max_clients, max_concurrent) < 1:
             raise ValueError("read limits must be positive")
+        self._max_concurrent = max_concurrent
+        self._in_flight = 0
         self._reads_per_window = reads_per_window
         self._window_seconds = window_seconds
         self._max_clients = max_clients
@@ -102,6 +109,19 @@ class ReadLimiter:
             return Refused("rate_limited", self._seconds_until_end(window, now))
         window.reads += 1
         return Admitted()
+
+    def enter(self) -> bool:
+        """Take one of the concurrent read slots; ``False`` when none is free.
+        A read that took one gives it back with :meth:`leave`."""
+
+        if self._in_flight >= self._max_concurrent:
+            return False
+        self._in_flight += 1
+        return True
+
+    def leave(self) -> None:
+        assert self._in_flight > 0
+        self._in_flight -= 1
 
     def _drop_ended(self, now: float) -> None:
         # Windows enter the table in the order they start, so the ended ones

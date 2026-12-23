@@ -73,11 +73,29 @@ def test_a_refused_new_client_takes_no_place_in_the_table() -> None:
 
 
 @pytest.mark.parametrize(
-    ("reads", "window", "clients"), [(0, 60, 1), (1, 0, 1), (1, 60, 0)]
+    ("reads", "window", "clients", "concurrent"),
+    [(0, 60, 1, 1), (1, 0, 1, 1), (1, 60, 0, 1), (1, 60, 1, 0)],
 )
-def test_limits_must_be_positive(reads: int, window: int, clients: int) -> None:
+def test_limits_must_be_positive(
+    reads: int, window: int, clients: int, concurrent: int
+) -> None:
     with pytest.raises(ValueError, match="positive"):
-        ReadLimiter(reads_per_window=reads, window_seconds=window, max_clients=clients)
+        ReadLimiter(
+            reads_per_window=reads,
+            window_seconds=window,
+            max_clients=clients,
+            max_concurrent=concurrent,
+        )
+
+
+def test_concurrent_slots_are_bounded_and_given_back() -> None:
+    limiter = ReadLimiter(
+        reads_per_window=1, window_seconds=60, max_clients=1, max_concurrent=2
+    )
+    assert limiter.enter() and limiter.enter()
+    assert not limiter.enter()
+    limiter.leave()
+    assert limiter.enter()
 
 
 @pytest.mark.parametrize(

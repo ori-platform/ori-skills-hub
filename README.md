@@ -282,8 +282,16 @@ in a fixed 60-second window; past that it is answered `429 rate_limited` with
 holds an IPv6 address, with an IPv4-mapped address counted as its IPv4
 address. The Hub tracks at most `HUB_PUBLIC_READ_MAX_CLIENTS` clients (default
 10,000); while every tracked window is still open, a new client is answered
-`503 unavailable` with `Retry-After`. The windows are counted in each Hub
-process on its own.
+`503 unavailable` with `Retry-After`. At most `HUB_PUBLIC_READ_MAX_CONCURRENT`
+public reads (default 64) are answered at once; a read past that is answered
+`503 unavailable` with `Retry-After: 1`. These counts are kept in each Hub
+process on its own. A party holding more addresses or IPv6 /64s than
+`HUB_PUBLIC_READ_MAX_CLIENTS` can hold every tracked window open, so that new
+clients are answered `503` meanwhile.
+
+`python -m hub.web.serve` takes each client from its socket's peer address,
+never from a forwarded header, and refuses a request whose header block is
+over 16 KiB.
 
 ## Hub Signing Keys
 

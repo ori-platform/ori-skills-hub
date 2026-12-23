@@ -1250,3 +1250,23 @@ def test_a_read_without_a_peer_address_answers_503(fixture: Any) -> None:
     assert b"".join(m.get("body", b"") for m in messages[1:]) == (
         b'{"error":"unavailable","v":1}'
     )
+
+
+def test_public_reads_answer_503_past_the_concurrent_bound(fixture: Any) -> None:
+    limiter = ReadLimiter(
+        reads_per_window=100, window_seconds=60, max_clients=10, max_concurrent=1
+    )
+    client = TestClient(fixture.app(read_limiter=limiter))
+    assert limiter.enter()
+    response = client.get("/api/skills")
+    assert (response.status_code, response.content) == (
+        503,
+        b'{"error":"unavailable","v":1}',
+    )
+    assert response.headers["Retry-After"] == "1"
+    limiter.leave()
+    # A slot is given back after a refused read and after an answered one.
+    assert client.get("/api/skills/bad!").status_code == 400
+    assert client.get("/api/skills/nothing").status_code == 404
+    assert client.get("/api/skills").status_code == 200
+    assert client.get("/api/skills").status_code == 200
