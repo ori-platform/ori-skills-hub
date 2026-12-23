@@ -16,11 +16,36 @@ from hub.db import Database
 
 # Triggers and indexes are compared by name and by normalised SQL. Tables are
 # compared by what they enforce, not by their CREATE TABLE text, which differs
-# in column order, constraint order and the parenthesisation of defaults: each
-# column (name, type, NOT NULL, primary key position), each foreign key, each
-# UNIQUE constraint and each CHECK expression. Constraint names are not
-# compared; they change no enforcement.
+# in column order, constraint order, where a CHECK is written and the
+# parenthesisation of defaults: each column (name, type, NOT NULL, primary key
+# position, collation), each foreign key, each UNIQUE constraint, each CHECK
+# expression and the table options after the column list. Constraint names are
+# not compared; they change no enforcement. Column defaults are compared apart,
+# because some differ today.
 _KINDS = ("trigger", "table", "index")
+
+# Column defaults that differ between the two paths today, as
+# (table, column): (migrated, bootstrap), each as PRAGMA table_info gives it
+# with outer parentheses removed. The test fails if this list is not exact, so
+# a new difference and a reconciled one both fail it.
+_KNOWN_DEFAULT_DIFFERENCES: dict[tuple[str, str], tuple[str | None, str | None]] = {
+    # Added to existing tables by migration with a backfill default; the model
+    # declares none.
+    ("artifacts", "author_artifact_digest"): (
+        "'sha256:0000000000000000000000000000000000000000000000000000000000000000'",
+        None,
+    ),
+    ("artifacts", "author_artifact_signature"): ("'unavailable'", None),
+    ("artifacts", "scanner_verdict"): ("'unavailable'", None),
+    # The migration declares a server default where the model declares only a
+    # Python-side default.
+    ("scan_jobs", "attempt_count"): ("'0'", None),
+    ("scan_jobs", "detail"): ("''", None),
+    ("scan_jobs", "stats_json"): ("'{}'", None),
+    # An integer literal on one path and a text literal on the other; the
+    # column's integer affinity stores both as 0.
+    ("skill_versions", "requires_scan"): ("0", "'0'"),
+}
 
 
 def _normalise(sql: str) -> str:
@@ -28,49 +53,122 @@ def _normalise(sql: str) -> str:
     return re.sub(r"\s+", " ", without_guard).strip()
 
 
+def _outside_quotes(sql: str) -> list[bool]:
+    """For each character, whether it lies outside every quoted token: a
+    '...' string, a "...", `...` or [...] identifier."""
+
+    closers = {"'": "'", '"': '"', "`": "`", "[": "]"}
+    outside: list[bool] = []
+    closer = ""
+    for char in sql:
+        if closer:
+            outside.append(False)
+            if char == closer:
+                closer = ""
+        else:
+            closer = closers.get(char, "")
+            outside.append(not closer)
+    assert not closer, f"unterminated quote in {sql!r}"
+    return outside
+
+
+def _closing_paren(sql: str, outside: list[bool], start: int) -> int:
+    """The index of the ``)`` that closes the ``(`` just before ``start``."""
+
+    depth = 1
+    for index in range(start, len(sql)):
+        if not outside[index]:
+            continue
+        if sql[index] == "(":
+            depth += 1
+        elif sql[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    raise AssertionError(f"unbalanced parentheses in {sql!r}")
+
+
 def _checks(sql: str) -> list[str]:
     """Every CHECK expression in a CREATE TABLE statement, normalised."""
 
+    outside = _outside_quotes(sql)
     found: list[str] = []
     for match in re.finditer(r"\bCHECK\s*\(", sql, flags=re.IGNORECASE):
-        if _quoted_at(sql, match.start()):
-            continue
-        depth, index, quote = 1, match.end(), ""
-        while depth:
-            char = sql[index]
-            if quote:
-                if char == quote:
-                    quote = ""
-            elif char in "'\"":
-                quote = char
-            elif char == "(":
-                depth += 1
-            elif char == ")":
-                depth -= 1
-            index += 1
-        found.append(_normalise(sql[match.end() : index - 1]))
+        if outside[match.start()]:
+            end = _closing_paren(sql, outside, match.end())
+            found.append(_normalise(sql[match.end() : end]))
     return sorted(found)
 
 
-def _quoted_at(sql: str, position: int) -> bool:
-    quote = ""
-    for char in sql[:position]:
-        if quote:
-            if char == quote:
-                quote = ""
-        elif char in "'\"":
-            quote = char
-    return bool(quote)
+def _columns_and_options(sql: str) -> tuple[dict[str, str | None], str]:
+    """Each column's collation, by column name, and the table options after
+    the column list, normalised."""
+
+    outside = _outside_quotes(sql)
+    start = next(i for i, char in enumerate(sql) if char == "(" and outside[i]) + 1
+    end = _closing_paren(sql, outside, start)
+    parts: list[str] = []
+    depth, part_start = 0, start
+    for index in range(start, end):
+        if not outside[index]:
+            continue
+        if sql[index] == "(":
+            depth += 1
+        elif sql[index] == ")":
+            depth -= 1
+        elif sql[index] == "," and depth == 0:
+            parts.append(sql[part_start:index])
+            part_start = index + 1
+    parts.append(sql[part_start:end])
+    collations: dict[str, str | None] = {}
+    for part in parts:
+        definition = part.strip()
+        if re.match(
+            r"(CONSTRAINT|CHECK|UNIQUE|PRIMARY|FOREIGN)\b", definition, re.IGNORECASE
+        ):
+            continue
+        identifier = re.match(r'\[[^\]]*\]|"(?:[^"]|"")*"|`[^`]*`|\S+', definition)
+        assert identifier is not None, definition
+        name = identifier.group(0)
+        if name[0] in '["`':
+            name = name[1:-1].replace(name[0] * 2, name[0])
+        collation = re.search(
+            r'\bCOLLATE\s+(\[[^\]]*\]|"(?:[^"]|"")*"|`[^`]*`|\w+)',
+            definition,
+            re.IGNORECASE,
+        )
+        collations[name] = (
+            collation.group(1).strip('[]"`').upper() if collation else None
+        )
+    return collations, _normalise(sql[end + 1 :]).upper()
 
 
-def _objects(database_path: Path) -> dict[str, dict[str, str]]:
+def _default(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    while value.startswith("(") and value.endswith(")"):
+        value = value[1:-1].strip()
+    return value
+
+
+def _objects(
+    database_path: Path,
+) -> tuple[dict[str, dict[str, str]], dict[tuple[str, str], str | None]]:
     with sqlite3.connect(database_path) as connection:
+        other = connection.execute(
+            "SELECT type, name FROM sqlite_master WHERE type NOT IN "
+            "('trigger', 'table', 'index')"
+        ).fetchall()
+        # The Hub declares no views; one on either path would go uncompared.
+        assert not other, f"schema objects of a kind not compared: {other}"
         rows = connection.execute(
             "SELECT type, name, sql FROM sqlite_master "
             "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
             "AND name != 'alembic_version'"
         ).fetchall()
         found: dict[str, dict[str, str]] = {kind: {} for kind in _KINDS}
+        defaults: dict[tuple[str, str], str | None] = {}
         for kind, name, sql in rows:
             if kind == "table":
                 columns = connection.execute(f'PRAGMA table_info("{name}")').fetchall()
@@ -87,19 +185,27 @@ def _objects(database_path: Path) -> dict[str, dict[str, str]]:
                     for index in connection.execute(f'PRAGMA index_list("{name}")')
                     if index[3] == "u"
                 ]
+                collations, options = _columns_and_options(sql)
+                assert set(collations) == {c[1] for c in columns}, name
+                for column in columns:
+                    defaults[(name, column[1])] = _default(column[4])
                 found[kind][name] = repr(
                     (
-                        sorted((c[1], c[2].upper(), c[3], c[5]) for c in columns),
+                        sorted(
+                            (c[1], c[2].upper(), c[3], c[5], collations[c[1]])
+                            for c in columns
+                        ),
                         # (table, from, to, on update, on delete, match), by
                         # position within each key.
                         sorted(tuple(key[1:]) for key in foreign_keys),
                         sorted(unique),
                         _checks(sql),
+                        options,
                     )
                 )
             else:
                 found[kind][name] = _normalise(sql)
-    return found
+    return found, defaults
 
 
 def test_bootstrap_schema_matches_migrated_schema(
@@ -130,8 +236,8 @@ def test_bootstrap_schema_matches_migrated_schema(
 
     asyncio.run(build())
 
-    migrated = _objects(migrated_path)
-    bootstrap = _objects(bootstrap_path)
+    migrated, migrated_defaults = _objects(migrated_path)
+    bootstrap, bootstrap_defaults = _objects(bootstrap_path)
 
     # Rule out a vacuous pass: both databases hold objects of every kind.
     for kind in _KINDS:
@@ -154,3 +260,11 @@ def test_bootstrap_schema_matches_migrated_schema(
             f"  bootstrap: {bootstrap[kind][name]}"
             for name in differing
         )
+
+    assert set(migrated_defaults) == set(bootstrap_defaults)
+    differing_defaults = {
+        column: (migrated_defaults[column], bootstrap_defaults[column])
+        for column in migrated_defaults
+        if migrated_defaults[column] != bootstrap_defaults[column]
+    }
+    assert differing_defaults == _KNOWN_DEFAULT_DIFFERENCES
