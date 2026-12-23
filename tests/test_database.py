@@ -1120,7 +1120,7 @@ def test_direct_sql_audit_is_validated_and_applies_transition_atomically(
                 "actor_id": "reviewer:direct-sql",
                 "prior_status": SkillStatus.PENDING_REVIEW.value,
                 "new_status": SkillStatus.LISTED.value,
-                "reason": "manual Tier C/D review passed",
+                "reason": "manual Tier C review passed",
                 "correlation_id": "review:direct-sql",
                 "idempotency_key": "review:direct-sql",
                 "manifest_digest": _MANIFEST_DIGEST,
@@ -1268,7 +1268,7 @@ def test_review_and_unlist_retain_complete_server_owned_history(
                 version="1.0.0",
                 target_status=SkillStatus.LISTED,
                 authenticated_actor_id="reviewer:42",
-                reason="manual Tier C/D review passed",
+                reason="manual Tier C review passed",
                 correlation_id="review:energy:1.0.0",
                 idempotency_key="approve-energy-1.0.0",
             )
@@ -1319,7 +1319,7 @@ def test_review_metadata_and_revision_cannot_diverge_from_audit(
                 version="1.0.0",
                 target_status=SkillStatus.LISTED,
                 authenticated_actor_id="reviewer:42",
-                reason="manual Tier C/D review passed",
+                reason="manual Tier C review passed",
                 correlation_id="review:energy:1.0.0",
                 idempotency_key="approve-energy-1.0.0",
             )

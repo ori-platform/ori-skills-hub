@@ -47,7 +47,7 @@ class SkillValidationResult:
 
     @property
     def declares_tier_cd(self) -> bool:
-        """Return whether any trigger or action declares Tier C/D authority."""
+        """Return whether any trigger or action declares Tier C authority."""
 
         return bool(self.declared_tiers.intersection(_MANUAL_REVIEW_TIERS))
 
@@ -436,8 +436,8 @@ def validate_skill_metadata(skill_yaml: object) -> SkillValidationResult:
     """Validate decoded skill metadata and return its authority classification.
 
     Unknown top-level metadata remains allowed for runtime-compatible descriptive
-    fields and extensions. Every field defined by ``skills-package/v1`` is
-    validated when present, and all required behavioral fields are enforced.
+    fields and extensions. Every field the validator knows is validated when
+    present, and all required behavioral fields are enforced.
     """
 
     root = _require_mapping(skill_yaml, "skill")

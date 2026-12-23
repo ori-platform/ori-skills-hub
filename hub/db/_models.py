@@ -1652,7 +1652,7 @@ def _validate_initial_skill(
         )
     if target.declares_tier_cd and target.status == SkillStatus.LISTED.value:
         raise InvalidStateTransitionError(
-            "Tier C/D skills cannot be created in the listed state"
+            "Tier C skills cannot be created in the listed state"
         )
     if target.requires_scan and target.status == SkillStatus.LISTED.value:
         raise InvalidStateTransitionError(

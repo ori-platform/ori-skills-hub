@@ -10,7 +10,7 @@ High-priority findings include:
 
 - unsigned or tampered tarballs accepted by publish flow,
 - skill stored before signature verification,
-- Tier C/D skill listed without admin approval,
+- Tier C skill listed without admin approval,
 - path traversal in local or object storage,
 - executing community skill code inside the Hub,
 - private key or secret exposure,

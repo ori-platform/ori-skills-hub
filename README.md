@@ -14,7 +14,7 @@ Bootstrap scope:
 - FastAPI-oriented service boundary.
 - Skill metadata and review status models.
 - Profile-separated Ed25519 signing, verification, and Hub key management.
-- Tier C/D review gate helpers.
+- Tier C review gate helpers.
 - Async SQLAlchemy persistence with append-only transition audit.
 - Local filesystem storage backend for signed tarballs.
 - Optional VirusTotal scan wrapper with safe disabled behavior.
@@ -217,7 +217,7 @@ material. Replayed idempotency keys and existing skill versions return `409`.
 Malformed, invalid, or tampered archives and metadata return `422`; archives
 over the ingress limit return `413`.
 
-Tier C/D skills always enter `pending_review`. A suspicious or unavailable
+Tier C skills always enter `pending_review`. A suspicious or unavailable
 scanner result also remains `pending_review`, even for lower-tier skills. Hub
 admission is distribution evidence, not runtime authority: `ori-runtime`
 independently verifies the signed package before execution.
@@ -375,8 +375,8 @@ top-level `signature` to remain semantically unchanged.
 ## Skill Contract Validation
 
 Decoded manifests are validated by `hub.core.validation` without importing
-runtime or SDK internals. The validator enforces the current skill-package v1
-field shapes, trigger and action tiers, names, references, duplicate defenses,
+runtime or SDK internals. The validator enforces manifest field shapes, trigger
+and action tiers, names, references, duplicate defenses,
 history-placeholder limit, and Tier B/C execution invariants. No package may
 declare Tier D, on a trigger or an action, and `bypass_llm` must be false.
 Physical Tier B actions require approval or post-action policy, never both;
@@ -386,7 +386,7 @@ actions.
 
 Review classification consumes the same validated result. Malformed metadata is
 rejected instead of being classified for automatic listing, and any valid
-trigger or declared action carrying Tier C/D authority requires manual review.
+trigger or declared action carrying Tier C authority requires manual review.
 Descriptive top-level extensions remain intact and validation never opens or
 executes package hook code.
 
@@ -440,7 +440,7 @@ other unavailable outcomes remain non-public for retry or manual review.
 
 Clean Tier A/B publications are listed only after the normalized evidence is
 durable and the existing append-only audit transition commits in the same
-transaction. Clean Tier C/D publications remain pending manual review.
+transaction. Clean Tier C publications remain pending manual review.
 Malicious publications are rejected through the same audited transition path.
 Exhausted, suspicious, malformed, rate-limited, authentication-failed, and
 unavailable jobs never list automatically.

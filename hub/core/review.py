@@ -1,7 +1,7 @@
 # Copyright 2026 Ori Nexus Systems LTD
 # SPDX-License-Identifier: Apache-2.0
 
-"""Review gate helpers for Tier C/D skill packages."""
+"""Review gate helpers for Tier C skill packages."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from hub.core.validation import validate_skill_metadata
 
 
 def declares_tier_cd(skill_yaml: Mapping[str, object]) -> bool:
-    """Return Tier C/D authority only after validating the entire package."""
+    """Return Tier C authority only after validating the entire package."""
 
     return validate_skill_metadata(skill_yaml).declares_tier_cd
 
@@ -25,10 +25,10 @@ def publish_decision(skill_yaml: Mapping[str, object]) -> PublishDecision:
         return PublishDecision(
             status=SkillStatus.PENDING_REVIEW,
             declares_tier_cd=True,
-            reason="skill declares Tier C/D authority",
+            reason="skill declares Tier C authority",
         )
     return PublishDecision(
         status=SkillStatus.LISTED,
         declares_tier_cd=False,
-        reason="skill has no Tier C/D authority",
+        reason="skill has no Tier C authority",
     )
